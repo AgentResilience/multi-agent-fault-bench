@@ -3,6 +3,7 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -12,7 +13,10 @@ from typing import Callable
 from . import agents
 from ._output import parse_verdict
 from .evaluator import EVALUATOR_VERSION, evaluate, extract_ground_truth
-from .inference import SCHEMA_VERSION, EdgeFirst, InferenceClient, Limits, StepContext, ids
+from .inference import (
+    SCHEMA_VERSION, EdgeFirst, Endpoint, InferenceClient, Limits, MockInferenceClient,
+    Single, StepContext, ids,
+)
 from .tasks import Task
 
 
@@ -22,7 +26,8 @@ class Generation:
     temperature: float = 0.0
 
     def __post_init__(self):
-        if self.max_tokens < 1 or not math.isfinite(self.temperature) or self.temperature < 0:
+        if (isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int)
+                or self.max_tokens < 1 or not math.isfinite(self.temperature) or self.temperature < 0):
             raise ValueError("Invalid generation settings")
 
 
@@ -37,28 +42,39 @@ class Prompts:
 def _strategy(policy):
     edge_names = {"edge_cpu", "edge_gpu"}
     if isinstance(policy, EdgeFirst):
-        if policy.edge.name in edge_names and policy.cloud.name == "cloud":
+        if (isinstance(policy.edge, Endpoint) and isinstance(policy.cloud, Endpoint)
+                and policy.edge.name in edge_names and policy.cloud.name == "cloud"):
             return "edge_first"
-    elif policy.endpoint.name in edge_names:
-        return "edge_only"
-    elif policy.endpoint.name == "cloud":
-        return "cloud_only"
+    elif isinstance(policy, Single) and isinstance(policy.endpoint, Endpoint):
+        if policy.endpoint.name in edge_names:
+            return "edge_only"
+        if policy.endpoint.name == "cloud":
+            return "cloud_only"
     raise ValueError("Policy endpoints do not match the workflow routing contract")
 
 
 def run_workflow(
     client: InferenceClient, task: Task, run_id, repetition, policy, *,
     single=False, limits=Limits(), workflow_deadline_s=None,
-    prompts=Prompts(), generation=None, clock=None,
+    prompts=Prompts(), generation=None, clock=None, simulated_prompt_s=0.0,
 ):
     """Return one finalized workflow record. The client owns attempt logging."""
-    if not run_id or not task.task_id or type(repetition) is not int or repetition < 0:
-        raise ValueError("Invalid workflow identity")
-    for budget in (workflow_deadline_s, limits.step_deadline_s):
-        if budget is not None and (not math.isfinite(budget) or budget < 0):
-            raise ValueError("Deadlines must be finite and nonnegative")
+    if not isinstance(limits, Limits):
+        raise TypeError("limits must be a Limits instance")
+    for option, value in (("workflow_deadline_s", workflow_deadline_s),
+                          ("simulated_prompt_s", simulated_prompt_s)):
+        if value is None and option == "workflow_deadline_s":
+            continue
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{option} must be finite and nonnegative")
     strategy = _strategy(policy)
     workflow_id = ids.workflow_id(run_id, task.task_id, repetition)
+    mock_clock = clock is None and isinstance(client, MockInferenceClient)
+    if simulated_prompt_s and not mock_clock:
+        raise ValueError("simulated_prompt_s requires the default mock clock")
+    if mock_clock:
+        clock = partial(client.now, workflow_id)
     if clock is None:
         clock = monotonic
         clock_start = clock()
@@ -81,6 +97,8 @@ def run_workflow(
         result = None
         if budget != 0:
             messages = build_messages()
+            if simulated_prompt_s:
+                client.advance(workflow_id, simulated_prompt_s)
             ctx = StepContext(run_id, workflow_id, task.task_id, sid, role, retry_of)
             settings = generation.get(role, Generation()) if generation else Generation()
             elapsed = clock() - step_start

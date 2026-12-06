@@ -1,4 +1,4 @@
-# Workflow runner draft
+# Workflow runner
 
 `mafb.workflow.run_workflow` runs one question through a supplied
 `InferenceClient`. Use `single=True` for the single-agent baseline. The
@@ -17,15 +17,24 @@ numerical grade are separate fields across the linked records.
 Workflow budgets cover prompt construction and dispatch. The client receives
 the remaining budget capped by the step limit. The runner cannot interrupt a
 synchronous call. Exceeding either budget retains the observed attempt and
-candidate and ends the workflow with `deadline_exceeded`. The default clock
-uses monotonic elapsed time and anchors logged timestamps to the Unix epoch.
-An injected clock must share the attempt telemetry timeline.
+candidate and ends the workflow with `deadline_exceeded`. For real execution
+the default clock uses monotonic elapsed time and anchors logged timestamps to
+the Unix epoch. With `MockInferenceClient`, the runner reads `now(workflow_id)`
+and uses `advance(workflow_id, seconds)` to charge the deterministic prompt
+time configured by `simulated_prompt_s`, which defaults to zero. An injected
+clock must share the attempt telemetry timeline. An exhausted budget before
+dispatch produces a failed step with no attempt.
 
 `run_batch` takes a client factory, tasks, separate answers, an output directory,
 a run ID and an inference policy. It bounds simultaneous workflows by
-`concurrency`, uses one client per workflow and writes finalized records in
-input order. Configure the factory's clients to use a shared, concurrency-safe
-attempt sink. The experiment owner owns the sink lifecycle and manifest.
+`concurrency`, calls the client factory for each workflow, and writes finalized
+records in input order. A shared mock client provides independent clocks
+and a concurrency-safe attempt sink. The experiment owner manages the sink and
+manifest. Record the expected workflow count from the submitted workload before
+execution. After all logs are closed, record actual row counts by filename and
+the verified model digest and hardware tier for each endpoint used. If fault
+evidence is added later, record its row count in the manifest too. The manifest
+format is defined in the [record validator contract](../schemas/README.md).
 The runner creates exclusive workflow and grade logs and flushes each row.
 When a client raises, the runner stops submitting jobs as soon as it observes
 the error, writes finalized results from jobs already in flight, and propagates
@@ -60,6 +69,7 @@ reason. Any change to prompt wording, parsing or generation defaults should
 be evaluated separately on pilot inputs. This draft ran no model probes or
 reserved-subset evaluations.
 
-The mock in the current base reconstructs multiline text and simulates each
-call separately. After PR1 integration, use the mock's `now(workflow_id)` and
-`advance(workflow_id, seconds)` for simulated workflow timing.
+The merged mock preserves multiline answers and uses independent workflow
+clocks. Use a zero start time for deterministic tests with sub-microsecond
+budget separations. The merged mock compares some deadlines on the epoch time
+axis, where rounding can change ordering or skip fallback.
