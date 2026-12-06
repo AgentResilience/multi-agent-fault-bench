@@ -7,11 +7,14 @@ attempt_faults.jsonl, written after the run by analyze_faults.py (Attempt Log se
 """
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import List, Literal, Optional, Protocol, Union
 
-SCHEMA_VERSION = "0.3"
+SCHEMA_VERSION = "0.2"      # must match the Attempt Log doc, section 3
 
+ROLES = ("planner", "worker", "checker", "single")
 Role = Literal["planner", "worker", "checker", "single"]
 Status = Literal["ok", "aborted", "transport_error", "http_error", "protocol_error"]
 FailureReason = Literal["all_attempts_failed", "deadline_exhausted"]
@@ -22,6 +25,12 @@ class Endpoint:
     name: str              # "edge_cpu" | "edge_gpu" | "cloud"
     url: str               # through the fault proxy, never direct
     model: str             # e.g. "qwen2.5:1.5b"
+
+    def __post_init__(self):
+        for f in ("name", "url", "model"):
+            v = getattr(self, f)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"Endpoint.{f} must be a non-empty string, got {v!r}")
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,26 @@ class StepContext:
     role: Role
     semantic_retry_of: Optional[str] = None
 
+    def __post_init__(self):
+        # Catches runner bugs at the call site instead of in the validator afterwards.
+        if self.role not in ROLES:
+            raise ValueError(f"role must be one of {ROLES}, got {self.role!r}")
+        wf = re.fullmatch(re.escape(self.run_id) + "/" + re.escape(self.task_id) + r"/r\d+",
+                          self.workflow_id)
+        if not wf:
+            raise ValueError(f"workflow_id {self.workflow_id!r} does not match "
+                             f"'<run_id>/<task_id>/r<rep>' for run {self.run_id!r}, "
+                             f"task {self.task_id!r} (use ids.workflow_id)")
+        if not re.fullmatch(re.escape(self.workflow_id) + "/" + self.role + r"\d+",
+                            self.step_id):
+            raise ValueError(f"step_id {self.step_id!r} does not match "
+                             f"'<workflow_id>/{self.role}<k>' (use ids.step_id)")
+        if self.semantic_retry_of is not None:
+            if (not self.semantic_retry_of.startswith(self.workflow_id + "/")
+                    or self.semantic_retry_of == self.step_id):
+                raise ValueError(f"semantic_retry_of {self.semantic_retry_of!r} must be an "
+                                 f"earlier step_id of workflow {self.workflow_id!r}")
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -43,6 +72,18 @@ class Limits:
     connect_timeout_s: float = 5.0
     step_deadline_s: Optional[float] = None  # budget for the whole step, incl. fallback
     # Defaults are placeholders until calibrated on the live baseline.
+
+    def __post_init__(self):
+        for f in ("ttft_deadline_s", "stream_idle_s", "read_timeout_s", "connect_timeout_s",
+                  "step_deadline_s"):
+            v = getattr(self, f)
+            if v is None and f not in ("read_timeout_s", "connect_timeout_s"):
+                continue
+            if (isinstance(v, bool) or not isinstance(v, (int, float))
+                    or not math.isfinite(v) or v <= 0):
+                raise ValueError(f"Limits.{f} must be a finite number > 0"
+                                 f"{'' if f in ('read_timeout_s', 'connect_timeout_s') else ' or None'}"
+                                 f", got {v!r}")
 
 
 @dataclass(frozen=True)
@@ -54,6 +95,11 @@ class Single:
 class EdgeFirst:
     edge: Endpoint
     cloud: Endpoint        # at most one fallback per step
+
+    def __post_init__(self):
+        if self.edge.name == self.cloud.name:
+            raise ValueError(f"EdgeFirst needs two different endpoints, got "
+                             f"{self.edge.name!r} twice")
 
 
 Policy = Union[Single, EdgeFirst]   # v1: the same policy for every role
