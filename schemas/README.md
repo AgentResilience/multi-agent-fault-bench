@@ -19,6 +19,20 @@ Reported token counts come from server usage. Computed counts require a named
 tokenizer. SSE content chunks are a separate observation and can be used as an
 explicit TPOT basis. Missing counts stay null, while zero is an observed count.
 
+Attempt outcome fields must agree:
+
+| `status` | `error_kind` | `cancelled_by_client` |
+| --- | --- | --- |
+| `ok` | null | false |
+| `aborted` | `ttft_deadline`, `stream_idle`, `step_deadline` | true |
+| `aborted` | `read_timeout` | false |
+| `transport_error` | `connect_timeout`, `conn_refused`, `conn_reset`, `stream_cut`, `stream_incomplete` | false |
+| `http_error` | `http_<code>`, matching the recorded `http_status` in 400–599 | false |
+| `protocol_error` | `bad_json` | false |
+
+An HTTP status in 400–599 requires `http_error`. A cloud fallback records
+`ttft_deadline_s` as null.
+
 Workflow steps are causal within their own workflow, and independent workflows
 may overlap. A checker rejection permits one correction. A second rejection
 completes the execution path and remains a rejection. An invalid checker response
@@ -36,8 +50,10 @@ python -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Exit 0 means the requested checks passed. Exit 1 reports bad input or record
-invariants. Exit 2 reports CLI usage errors. Measured overruns retain their
-attempts and candidate and require the workflow status `deadline_exceeded`.
+invariants. Exit 2 reports CLI usage errors. The CLI warns on measured workflow
+overruns and step overruns beyond the 1 µs timing tolerance. Overruns that
+require `deadline_exceeded` retain their recorded elapsed time, attempts and
+candidate.
 The workflow's `deadline_met` compares recorded elapsed time with the workflow
 budget. A logical step can exhaust its own deadline while the workflow budget
 remains. An exhausted workflow or logical step can record a zero budget and
@@ -58,18 +74,33 @@ A valid fault record looks like this:
 ```
 
 Changing `fault_exposed` to true in that record is invalid without supporting
-events. Changing the fault key fails joined validation. See
+events. Changing the fault key fails joined validation. A false
+`reached_server` conflicts with observed model content, a model finish reason
+or server-reported token usage. HTTP headers or status alone may come from an
+intermediary. See
 `tests/test_workflow_integration.py` for complete run examples, including
 a valid numerical grade with an invalid checker verdict.
 
-A finalized manifest includes `schema_version`, `run_id`, and ISO 8601 UTC
-`started_utc` and `ended_utc` timestamps. Set `expected_workflow_count` from the
-submitted workload before execution, so missing workflow and grade pairs can
-be detected even when the remaining records agree. Set `record_counts` by exact
-JSONL filename, including the fault file when present. Under `endpoints`,
-record each observed endpoint's `model_digest` as a SHA-256 digest and its
-`hardware_tier` as a nonempty label.
+### Finalized manifest
 
-Verifying planned identities, model digests, ground truth against the pinned
-dataset, and proxy event attribution requires evidence from the experiment
-configuration and dataset.
+The CLI checks these fields by default. Use `--records-only` to validate the
+JSONL files without a manifest.
+
+| Field | Validation |
+| --- | --- |
+| `schema_version`, `run_id` | Match the current schema and recorded run identity. |
+| `started_utc`, `ended_utc` | ISO 8601 UTC timestamps in chronological order. |
+| `code_commit`, `code_dirty` | Full 40-digit hexadecimal Git commit ID and a JSON boolean. |
+| `config_sha256`, `fault_config_sha256`, `task_set_sha256` | 64 hexadecimal digits each. |
+| `seed` | JSON integer. |
+| `fault_protocol`, `prompt_version` | Nonempty strings. |
+| `expected_workflow_count` | Positive integer from the submitted workload, matching the number of workflow rows. |
+| `record_counts` | Exact row counts keyed by JSONL filename, including the fault file when present. |
+| `endpoints` | Metadata for each observed endpoint. Each entry requires nonempty `model`, `backend_version` and `hardware_tier`, and a 64-digit hexadecimal `model_digest` with an optional `sha256:` prefix. The model must match all recorded attempts for the endpoint. |
+
+Informational fields may include `url`, `task_set`, `quantization`,
+`num_parallel`, `keep_alive`, `os`, `driver`, `machine_owner`, `client_host`,
+`python`, `requests_version`, `power_state` and `notes`.
+
+Hash checks validate the recorded format. Confirming the actual Git checkout,
+configuration, model or dataset requires the corresponding artifacts.

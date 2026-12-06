@@ -50,7 +50,7 @@ def make_context():
     )
 
 
-def make_attempts(fault=None):
+def make_attempts(fault=None, *, limits=Limits()):
     client = MockInferenceClient(
         answers={"*": "FINAL_ANSWER: 18"},
         faults={"*/a0": fault} if fault else {},
@@ -76,7 +76,7 @@ def make_attempts(fault=None):
         [{"role": "user", "content": "Solve 12 + 6"}],
         make_context(),
         policy,
-        Limits(),
+        limits,
     )
 
     return [r.to_dict() for r in result.attempts]

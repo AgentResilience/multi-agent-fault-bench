@@ -44,11 +44,24 @@ class TestValidateCLI(unittest.TestCase):
             "run_id": workflows[0]["run_id"],
             "started_utc": "2026-12-06T04:00:00Z",
             "ended_utc": "2026-12-06T04:01:00Z",
+            "code_commit": "b" * 40,
+            "code_dirty": False,
+            "config_sha256": "c" * 64,
+            "fault_config_sha256": "d" * 64,
+            "seed": 7,
+            "fault_protocol": "pilot-v1",
+            "prompt_version": "v1",
+            "task_set_sha256": "e" * 64,
             "expected_workflow_count": 1,
             "record_counts": {name: len(rows) for name, rows in files.items()},
             "endpoints": {
-                name: {"model_digest": "sha256:" + "a" * 64, "hardware_tier": name}
-                for name in ("edge_cpu", "cloud")
+                row["endpoint"]: {
+                    "model": row["model"],
+                    "model_digest": "sha256:" + "a" * 64,
+                    "backend_version": "1.0",
+                    "hardware_tier": row["endpoint"],
+                }
+                for row in attempts
             },
         }
 
@@ -78,6 +91,41 @@ class TestValidateCLI(unittest.TestCase):
             validate_run_directory(self.root),
             [],
         )
+
+    def test_required_manifest_metadata(self):
+        for metadata, invalid in (
+            (self.manifest, {
+                "code_commit": "b" * 39, "code_dirty": 0, "config_sha256": "g" * 64,
+                "fault_config_sha256": "d" * 63, "seed": True, "fault_protocol": 1,
+                "prompt_version": " ", "task_set_sha256": "e" * 65,
+                "expected_workflow_count": True, "record_counts": [],
+            }),
+            (self.manifest["endpoints"]["cloud"], {
+                "model": 1, "model_digest": "a" * 63, "backend_version": "",
+                "hardware_tier": None,
+            }),
+        ):
+            for key, bad_value in invalid.items():
+                original = metadata.pop(key)
+                with self.subTest(missing=key):
+                    self.write_manifest()
+                    self.assertIn(key, "\n".join(validate_run_directory(self.root)))
+                with self.subTest(key=key, value=bad_value):
+                    metadata[key] = bad_value
+                    self.write_manifest()
+                    self.assertIn(key, "\n".join(validate_run_directory(self.root)))
+                metadata[key] = original
+
+    def test_manifest_model_must_match_attempts(self):
+        self.manifest["endpoints"]["cloud"]["model"] = "different"
+        self.write_manifest()
+        self.assertIn("model disagrees", "\n".join(validate_run_directory(self.root)))
+
+    def test_informational_manifest_metadata_is_unconstrained(self):
+        self.manifest.update(notes={"pilot": "first"}, task_set=None, python=3.12)
+        self.manifest["endpoints"]["cloud"].update(url=None, keep_alive=0, quantization=None)
+        self.write_manifest()
+        self.assertEqual(validate_run_directory(self.root), [])
 
     def test_valid_cli(self):
         result = self.cli("--require-faults")

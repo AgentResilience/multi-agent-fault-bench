@@ -2,6 +2,7 @@
 
 import unittest
 
+from mafb.inference import Limits
 from mafb.validate import validate_record
 
 from test_record_schemas import make_attempts
@@ -9,6 +10,11 @@ from test_workflow_schemas import (
     workflow_record,
     grade_record,
 )
+
+TEST_LIMITS = {
+    "connect_timeout": Limits(connect_timeout_s=0.5),
+    "read_timeout": Limits(read_timeout_s=1.0),
+}
 
 
 class TestAttemptValidation(unittest.TestCase):
@@ -32,6 +38,56 @@ class TestAttemptValidation(unittest.TestCase):
             self.assertEqual(
                 validate_record("attempt", record), []
             )
+
+    def test_valid_failure_classifications(self):
+        for kind, status, cancelled in (
+            ("read_timeout", "aborted", False),
+            ("ttft_deadline", "aborted", True),
+            ("stream_idle", "aborted", True),
+            ("connect_timeout", "transport_error", False),
+            ("conn_refused", "transport_error", False),
+            ("conn_reset", "transport_error", False),
+            ("stream_incomplete", "transport_error", False),
+            ("bad_json", "protocol_error", False),
+            ("http_404", "http_error", False),
+            ("http_500", "http_error", False),
+        ):
+            with self.subTest(kind=kind):
+                record = make_attempts(kind, limits=TEST_LIMITS.get(kind, Limits()))[0]
+                self.assertEqual(record["error_kind"], kind)
+                self.assertEqual((record["status"], record["cancelled_by_client"]), (status, cancelled))
+                self.assertEqual(validate_record("attempt", record), [])
+
+    def test_contradictory_failure_classifications(self):
+        for kind, updates, expected in (
+            ("conn_reset", {"status": "aborted"}, "error_kind"),
+            ("conn_reset", {"cancelled_by_client": True}, "cancelled_by_client"),
+            ("read_timeout", {"cancelled_by_client": True}, "cancelled_by_client"),
+            ("ttft_deadline", {"cancelled_by_client": False}, "cancelled_by_client"),
+            ("http_500", {"http_status": None}, "http_status"),
+            ("http_500", {"http_status": 404}, "http_status"),
+            ("http_500", {"http_status": 200, "error_kind": "http_200"}, "http_status"),
+            ("stream_cut", {"http_status": 500}, "http_status"),
+            ("stream_incomplete", {"status": "protocol_error"}, "error_kind"),
+        ):
+            with self.subTest(kind=kind, updates=updates):
+                record = make_attempts(kind, limits=TEST_LIMITS.get(kind, Limits()))[0]
+                record.update(updates)
+                self.assertIn(expected, "\n".join(validate_record("attempt", record)))
+
+    def test_step_deadline_requires_budget_and_watchdog_cancellation(self):
+        record = make_attempts(limits=Limits(step_deadline_s=0.001))[0]
+        self.assertEqual(record["error_kind"], "step_deadline")
+        self.assertEqual(validate_record("attempt", record), [])
+        record.update(step_deadline_s=None, cancelled_by_client=False)
+        errors = "\n".join(validate_record("attempt", record))
+        self.assertIn("step budget", errors)
+        self.assertIn("cancelled_by_client", errors)
+
+    def test_cloud_fallback_disallows_ttft_watchdog(self):
+        record = make_attempts("conn_reset")[1]
+        record["ttft_deadline_s"] = 1
+        self.assertIn("cloud fallback", "\n".join(validate_record("attempt", record)))
 
     def test_corrupted_attempts(self):
         cases = [

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ._record_validation import finite_numbers, validate_record
-from ._run_validation import validate_run_records
+from ._run_validation import overran, validate_run_records
 
 
 def reject_constant(value):
@@ -99,6 +99,24 @@ def validate_manifest(manifest, records, counts):
     if timestamps.keys() == {"started_utc", "ended_utc"} and timestamps["ended_utc"] < timestamps["started_utc"]:
         errors.append("ended_utc precedes started_utc")
 
+    for key, pattern in (
+        ("code_commit", r"[a-fA-F0-9]{40}"),
+        ("config_sha256", r"[a-fA-F0-9]{64}"),
+        ("fault_config_sha256", r"[a-fA-F0-9]{64}"),
+        ("task_set_sha256", r"[a-fA-F0-9]{64}"),
+    ):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            errors.append(f"missing or invalid {key}")
+    if type(manifest.get("code_dirty")) is not bool:
+        errors.append("code_dirty must be a boolean")
+    if type(manifest.get("seed")) is not int:
+        errors.append("seed must be an integer")
+    for key in ("fault_protocol", "prompt_version"):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{key} must be a nonempty string")
+
     expected = manifest.get("expected_workflow_count")
     if type(expected) is not int or expected < 1:
         errors.append("expected_workflow_count must be a positive integer")
@@ -119,8 +137,12 @@ def validate_manifest(manifest, records, counts):
     endpoints = manifest.get("endpoints")
     if not isinstance(endpoints, dict):
         return errors + ["missing or invalid endpoints"]
-    observed = {row["endpoint"] for row in records["attempts"] if isinstance(row.get("endpoint"), str)}
-    for name in sorted(observed | endpoints.keys()):
+    observed = {}
+    for row in records["attempts"]:
+        name, model = row.get("endpoint"), row.get("model")
+        if isinstance(name, str) and isinstance(model, str):
+            observed.setdefault(name, set()).add(model)
+    for name in sorted(observed.keys() | endpoints.keys()):
         metadata = endpoints.get(name)
         if not isinstance(metadata, dict):
             errors.append(f"missing or invalid metadata for endpoint {name}")
@@ -128,9 +150,13 @@ def validate_manifest(manifest, records, counts):
         digest = metadata.get("model_digest")
         if not isinstance(digest, str) or not re.fullmatch(r"(?:sha256:)?[a-fA-F0-9]{64}", digest):
             errors.append(f"endpoint {name} has an invalid model_digest")
-        tier = metadata.get("hardware_tier")
-        if not isinstance(tier, str) or not tier.strip():
-            errors.append(f"endpoint {name} has an invalid hardware_tier")
+        for key in ("model", "backend_version", "hardware_tier"):
+            value = metadata.get(key)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"endpoint {name} has an invalid {key}")
+        model = metadata.get("model")
+        if isinstance(model, str) and name in observed and observed[name] != {model}:
+            errors.append(f"endpoint {name} model disagrees with recorded attempts")
     return errors
 
 
@@ -214,7 +240,11 @@ def validate_run_directory(
             ]
             for record, identity, limit in records_with_budgets:
                 budget = record[limit]
-                if budget is not None and record["total_s"] > budget:
+                exceeded = (
+                    workflow["deadline_met"] is False if record is workflow
+                    else overran(record, limit)
+                )
+                if exceeded:
                     warnings.warn(
                         f"{record[identity]} exceeded {limit} by "
                         f"{record['total_s'] - budget:.9g}s",
@@ -228,7 +258,7 @@ def main(argv=None):
     import sys
 
     parser = argparse.ArgumentParser(
-        description="Validate MAFB experimental run records"
+        description="Validate MAFB experimental run records and finalized run metadata"
     )
 
     parser.add_argument(

@@ -2,13 +2,12 @@
 
 from decimal import Decimal
 
-from ._record_validation import TIME_TOLERANCE, validate_record
+from ._record_validation import TIME_TOLERANCE, exceeds_budget, validate_record
 from ._output import extract_prediction, parse_verdict
 
 
 def overran(record, limit):
-    budget = record[limit]
-    return budget is not None and record["total_s"] > budget
+    return exceeds_budget(record["total_s"], record[limit])
 
 
 def validate_run_records(
@@ -180,8 +179,7 @@ def validate_run_records(
             if step_overrun:
                 require(position == len(steps) - 1, f"{sid}: execution continued after step overrun")
             workflow_budget = workflow["workflow_deadline_s"]
-            if (workflow_budget is not None
-                    and step["t_end"] - workflow["t_start"] - workflow_budget > TIME_TOLERANCE):
+            if exceeds_budget(step["t_end"] - workflow["t_start"], workflow_budget):
                 require(position == len(steps) - 1, f"{sid}: execution continued after workflow overrun")
 
             if role == "worker" and role_index == 1:
@@ -309,7 +307,7 @@ def validate_run_records(
                 dispatched_budget = step_attempts[0]["step_deadline_s"]
                 if dispatched_budget is not None:
                     require(
-                        dispatched_budget <= step["step_deadline_s"],
+                        not exceeds_budget(dispatched_budget, step["step_deadline_s"]),
                         f"{sid}: dispatched deadline exceeds step budget",
                     )
 
@@ -421,7 +419,7 @@ def validate_run_records(
                             f"{sid}: attempt deadline disagrees with step failure")
                     if workflow["strategy"] == "edge_first" and step["failure_reason"] == "all_attempts_failed":
                         require(len(step_attempts) == 2 or step_overrun
-                                or overran(workflow, "workflow_deadline_s"), f"{sid}: missing cloud fallback")
+                                or workflow["deadline_met"] is False, f"{sid}: missing cloud fallback")
 
         require(
             semantic_retries
@@ -562,6 +560,14 @@ def validate_run_records(
                 fault["fault_key"] == attempt["fault_key"],
                 f"{aid}: fault_key mismatch",
             )
+            if fault["reached_server"] is False:
+                require(
+                    all(attempt[key] is None for key in (
+                        "t_first_token", "finish_reason", "prompt_tokens_reported",
+                        "completion_tokens_reported", "prompt_tokens_cached_reported",
+                    )),
+                    f"{aid}: reached_server=false contradicts model response evidence",
+                )
 
         for aid in attempt_map:
             require(

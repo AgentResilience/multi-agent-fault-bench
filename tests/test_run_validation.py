@@ -4,6 +4,7 @@ import unittest
 from copy import deepcopy
 
 from mafb.validate import validate_run_records
+from mafb._record_validation import TIME_TOLERANCE
 
 from test_record_schemas import make_attempts
 from test_workflow_schemas import (
@@ -102,6 +103,43 @@ class TestRunValidation(unittest.TestCase):
 
     def test_valid_complete_run(self):
         self.assertEqual(self.errors(), [])
+
+    def test_deadline_rounding_and_measured_overrun(self):
+        workflow = self.workflows[0]
+        step = workflow["steps"][0]
+        duration = workflow["total_s"]
+        for budget in (duration, duration - TIME_TOLERANCE / 2):
+            with self.subTest(budget=budget):
+                step["step_deadline_s"] = budget
+                self.assertEqual(self.errors(), [])
+        step["step_deadline_s"] = duration - TIME_TOLERANCE * 2
+        self.assert_error("overrun must be classified")
+        workflow.update(status="deadline_exceeded", failure_reason="deadline_exhausted")
+        self.assertEqual(self.errors(), [])
+        self.assertEqual(step["total_s"], duration)
+
+    def test_dispatched_budget_rounding(self):
+        step = self.workflows[0]["steps"][0]
+        step["step_deadline_s"] = step["total_s"]
+        self.attempts[0]["step_deadline_s"] = step["step_deadline_s"] + TIME_TOLERANCE / 2
+        self.assertEqual(self.errors(), [])
+        self.attempts[0]["step_deadline_s"] = step["step_deadline_s"] + TIME_TOLERANCE * 2
+        self.assert_error("dispatched deadline exceeds step budget")
+
+    def test_reached_server_false_requires_no_model_response(self):
+        self.faults[0]["reached_server"] = False
+        self.assert_error("reached_server=false")
+
+        attempts, workflows, grades, faults = make_run(True)
+        faults[0]["reached_server"] = False
+        self.assertEqual(validate_run_records(attempts, workflows, grades, faults), [])
+        first = attempts[0]
+        first.update(t_headers=first["t_end"], http_status=200)
+        self.assertEqual(validate_run_records(attempts, workflows, grades, faults), [])
+        first.update(prompt_tokens_reported=0, token_source="both")
+        self.assertIn("reached_server=false", "\n".join(
+            validate_run_records(attempts, workflows, grades, faults)
+        ))
 
     def test_valid_fallback_run(self):
         self.assertEqual(

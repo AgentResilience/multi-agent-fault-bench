@@ -14,6 +14,14 @@ from jsonschema import Draft202012Validator
 
 SCHEMA_DIR = Path(__file__).resolve().parents[1] / "schemas"
 TIME_TOLERANCE = 1e-6
+WATCHDOG_ERRORS = {"ttft_deadline", "stream_idle", "step_deadline"}
+ERROR_KINDS = {
+    "aborted": WATCHDOG_ERRORS | {"read_timeout"},
+    "transport_error": {
+        "connect_timeout", "conn_refused", "conn_reset", "stream_cut", "stream_incomplete",
+    },
+    "protocol_error": {"bad_json"},
+}
 
 SCHEMAS = {
     "attempt": "attempt.schema.json",
@@ -37,6 +45,10 @@ def get_validator(kind):
 
 def close_time(a, b):
     return abs(a - b) <= TIME_TOLERANCE
+
+
+def exceeds_budget(elapsed, budget):
+    return budget is not None and elapsed - budget > TIME_TOLERANCE
 
 
 def finite_numbers(value):
@@ -123,6 +135,26 @@ def validate_attempt(r):
         )
 
     # Execution outcome invariants
+    error_kind = r["error_kind"]
+    http_status = r["http_status"]
+    require(
+        r["cancelled_by_client"] == (error_kind in WATCHDOG_ERRORS),
+        "cancelled_by_client disagrees with error_kind",
+    )
+    if r["status"] == "http_error":
+        require(
+            http_status is not None and http_status >= 400
+            and error_kind == f"http_{int(http_status)}",
+            "http_error requires matching http_status and error_kind (400–599)",
+        )
+    else:
+        require(
+            http_status is None or http_status < 400,
+            "HTTP error http_status requires http_error status",
+        )
+    if r["endpoint"] == "cloud" and r["attempt_index"] == 1:
+        require(r["ttft_deadline_s"] is None, "cloud fallback must have null ttft_deadline_s")
+
     if r["status"] == "ok":
         require(
             r["content_complete"],
@@ -140,19 +172,16 @@ def validate_attempt(r):
             r["t_first_token"] is not None,
             "successful attempt has no first token",
         )
-        require(
-            not r["cancelled_by_client"],
-            "successful attempt marked cancelled",
-        )
     else:
         require(
             not r["content_complete"],
             "failed attempt marked content_complete",
         )
-        require(
-            r["error_kind"] is not None,
-            "failed attempt has no error_kind",
-        )
+        if r["status"] != "http_error":
+            require(
+                error_kind in ERROR_KINDS[r["status"]],
+                "error_kind disagrees with attempt status",
+            )
 
     # Timing invariants
     require(
@@ -197,9 +226,8 @@ def validate_attempt(r):
 
     if r["error_kind"] == "step_deadline":
         require(
-            r["status"] == "aborted" and r["cancelled_by_client"]
-            and r["step_deadline_s"] is not None,
-            "attempt step_deadline lacks cancellation or a step budget",
+            r["step_deadline_s"] is not None,
+            "attempt step_deadline lacks a step budget",
         )
 
     require(
@@ -377,7 +405,7 @@ def validate_workflow(r):
     errors = []
 
     def check_duration(record, label):
-        if record["t_end"] < record["t_start"]:
+        if exceeds_budget(record["t_start"], record["t_end"]):
             errors.append(
                 f"{label}: end precedes start"
             )
