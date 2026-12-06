@@ -1,0 +1,203 @@
+"""Bounded workflow execution on the shared synchronous inference protocol."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+import json
+import math
+from pathlib import Path
+from time import time
+from typing import Callable
+
+from . import agents
+from ._output import parse_verdict
+from ._record_validation import TIME_TOLERANCE
+from .evaluator import EVALUATOR_VERSION, evaluate, extract_ground_truth
+from .inference import SCHEMA_VERSION, EdgeFirst, InferenceClient, Limits, StepContext, ids
+from .tasks import Task
+
+
+@dataclass(frozen=True)
+class Generation:
+    max_tokens: int = 256
+    temperature: float = 0.0
+
+    def __post_init__(self):
+        if self.max_tokens < 1 or not math.isfinite(self.temperature) or self.temperature < 0:
+            raise ValueError("Invalid generation settings")
+
+
+@dataclass(frozen=True)
+class Prompts:
+    planner: Callable = agents.planner_messages
+    worker: Callable = agents.worker_messages
+    checker: Callable = agents.checker_messages
+    single: Callable = agents.single_messages
+
+
+def _strategy(policy):
+    edge_names = {"edge_cpu", "edge_gpu"}
+    if isinstance(policy, EdgeFirst):
+        if policy.edge.name in edge_names and policy.cloud.name == "cloud":
+            return "edge_first"
+    elif policy.endpoint.name in edge_names:
+        return "edge_only"
+    elif policy.endpoint.name == "cloud":
+        return "cloud_only"
+    raise ValueError("Policy endpoints do not match the workflow routing contract")
+
+
+def run_workflow(
+    client: InferenceClient, task: Task, run_id, repetition, policy, *,
+    single=False, limits=Limits(), workflow_deadline_s=None,
+    prompts=Prompts(), generation=None, clock=time,
+):
+    """Return one finalized workflow record. The client owns attempt logging."""
+    if not run_id or not task.task_id or type(repetition) is not int or repetition < 0:
+        raise ValueError("Invalid workflow identity")
+    for budget in (workflow_deadline_s, limits.step_deadline_s):
+        if budget is not None and (not math.isfinite(budget) or budget < 0):
+            raise ValueError("Deadlines must be finite and nonnegative")
+    strategy = _strategy(policy)
+    workflow_id = ids.workflow_id(run_id, task.task_id, repetition)
+    start = clock()
+    steps = []
+    status, failure = "completed", None
+    candidate = candidate_step = verdict = None
+    semantic_retries = 0
+
+    def execute(role, index, build_messages, retry_of=None):
+        nonlocal status, failure
+        sid = ids.step_id(workflow_id, role, index)
+        step_start = clock()
+        budget = limits.step_deadline_s
+        if workflow_deadline_s is not None:
+            remaining = max(0, workflow_deadline_s - (step_start - start))
+            budget = remaining if budget is None else min(remaining, budget)
+        result = None
+        if budget != 0:
+            messages = build_messages()
+            elapsed = clock() - step_start
+            effective = None if budget is None else max(0, budget - elapsed)
+            if effective != 0:
+                ctx = StepContext(run_id, workflow_id, task.task_id, sid, role, retry_of)
+                settings = generation.get(role, Generation()) if generation else Generation()
+                result = client.complete(
+                    messages, ctx, policy, replace(limits, step_deadline_s=effective),
+                    settings.max_tokens, settings.temperature,
+                )
+
+        end = clock()
+        ok = result is not None and result.status == "ok"
+        reason = None if ok else result.failure_reason if result else "deadline_exhausted"
+        attempts = result.attempts if result else []
+        if result is not None and ok and (not attempts or result.content is None):
+            raise ValueError(f"{sid} returned success without a candidate and attempt")
+        steps.append(dict(
+            step_id=sid, role=role, semantic_retry_of=retry_of,
+            t_start=step_start, t_end=end, total_s=end - step_start,
+            step_deadline_s=budget, status="ok" if ok else "failed", failure_reason=reason,
+            attempt_ids=[attempt.attempt_id for attempt in attempts],
+            served_by=result.served_by if ok else None,
+            finish_reason=attempts[-1].finish_reason if ok else None,
+        ))
+        if reason == "deadline_exhausted":
+            status, failure = "deadline_exceeded", reason
+        elif reason == "all_attempts_failed":
+            status, failure = "failed", "inference_failed"
+        elif not ok:
+            raise ValueError(f"{sid} returned no recognized failure reason")
+        if workflow_deadline_s is not None and end - start - workflow_deadline_s > TIME_TOLERANCE:
+            status, failure = "deadline_exceeded", "deadline_exhausted"
+        return result.content if ok else None
+
+    question = task.question
+    if single:
+        candidate = execute("single", 0, lambda: prompts.single(question))
+        if candidate is not None:
+            candidate_step = steps[-1]["step_id"]
+    else:
+        plan = execute("planner", 0, lambda: prompts.planner(question))
+        feedback = None
+        for index in range(2):
+            if status != "completed":
+                break
+            retry_of = candidate_step if index else None
+            if index:
+                semantic_retries = 1
+                verdict = None
+            output = execute(
+                "worker", index,
+                lambda: prompts.worker(question, plan, candidate, feedback),
+                retry_of,
+            )
+            if output is not None:
+                candidate, candidate_step = output, steps[-1]["step_id"]
+            if status != "completed":
+                break
+            feedback = execute("checker", index, lambda: prompts.checker(question, candidate))
+            if feedback is not None:
+                verdict = parse_verdict(feedback) or "invalid"
+                if verdict == "invalid" and status == "completed":
+                    status, failure = "failed", "invalid_verdict"
+            if verdict != "reject":
+                break
+
+    end = clock()
+    measured = None if workflow_deadline_s is None else end - start - workflow_deadline_s <= TIME_TOLERANCE
+    if measured is False:
+        status, failure = "deadline_exceeded", "deadline_exhausted"
+    return dict(
+        schema_version=SCHEMA_VERSION, run_id=run_id, task_id=task.task_id,
+        workflow_id=workflow_id, repetition=repetition, strategy=strategy,
+        t_start=start, t_end=end, total_s=end - start, workflow_deadline_s=workflow_deadline_s,
+        deadline_met=measured, status=status, failure_reason=failure, steps=steps,
+        semantic_retry_count=semantic_retries, checker_verdict=verdict,
+        final_answer=candidate, final_answer_step_id=candidate_step,
+    )
+
+
+def grade_workflow(workflow, ground_truth):
+    candidate = workflow["final_answer"]
+    grade = evaluate(candidate, ground_truth) if candidate is not None else None
+    expected = grade.expected if grade else extract_ground_truth(ground_truth)
+    return dict(
+        schema_version=SCHEMA_VERSION,
+        **{key: workflow[key] for key in ("run_id", "task_id", "workflow_id")},
+        expected_answer=format(expected, "f"),
+        extracted_answer=format(grade.predicted, "f") if grade and grade.predicted is not None else None,
+        parse_status=grade.parse_status if grade else "not_evaluated",
+        is_correct=grade.is_correct if grade else None,
+        evaluator_version=EVALUATOR_VERSION,
+    )
+
+
+def run_batch(client_factory, tasks, answers, output_dir, run_id, policy, *,
+              concurrency=1, repetitions=1, **workflow_options):
+    """Execute a bounded batch and append each finalized pair to new log files."""
+    if min(concurrency, repetitions) < 1:
+        raise ValueError("Concurrency and repetitions must be positive")
+    tasks = list(tasks)
+    keys = {task.task_id for task in tasks}
+    if not tasks or len(keys) != len(tasks) or keys != set(answers):
+        raise ValueError("Tasks and answers must have matching unique IDs")
+    for answer in answers.values():
+        extract_ground_truth(answer)
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    jobs = [(task, rep) for task in tasks for rep in range(repetitions)]
+
+    def execute(job):
+        task, rep = job
+        return run_workflow(client_factory(), task, run_id, rep, policy, **workflow_options)
+
+    outputs = (root / "workflows.jsonl", root / "grades.jsonl")
+    if any(path.exists() for path in outputs):
+        raise FileExistsError("Workflow or grade log already exists")
+    with outputs[0].open("x", encoding="utf-8") as workflows, \
+         outputs[1].open("x", encoding="utf-8") as grades, \
+         ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for workflow in pool.map(execute, jobs):
+            grade = grade_workflow(workflow, answers[workflow["task_id"]])
+            for log, record in ((workflows, workflow), (grades, grade)):
+                log.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+                log.flush()
