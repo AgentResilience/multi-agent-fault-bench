@@ -174,5 +174,89 @@ class TestMockClient(unittest.TestCase):
         self.assertNotIn("fault_exposed", rows[0])                     # lives in attempt_faults.jsonl
 
 
+class TestMockReviewFixes(unittest.TestCase):
+    """Regression tests for the three PR1 review findings."""
+
+    MULTI = "Calculation: 12 + 6 = 18\nFINAL_ANSWER: 18"
+
+    def test_multiline_content_preserved(self):
+        m = MockInferenceClient(answers={"*": self.MULTI})
+        res = m.complete(MSGS, ctx(), Single(CLOUD), Limits())
+        self.assertEqual(res.content, self.MULTI)
+        self.assertEqual(res.attempts[0].content_sha256, ids.sha256_text(self.MULTI))
+        check_invariants(self, res.attempts)
+
+    def test_cut_stream_keeps_exact_prefix(self):
+        text = "line one\nline two\n\nline three\tend  "
+        m = MockInferenceClient(answers={"*": text}, faults={"*/a0": "stream_cut"})
+        r = m.complete(MSGS, ctx(), Single(CLOUD), Limits()).attempts[0]
+        self.assertTrue(text.startswith(r.content))
+        self.assertIn("\n", r.content)
+        self.assertEqual(r.content, "line one\nline")           # 7 chunks, cut after 3
+        m2 = MockInferenceClient(answers={"*": text})
+        self.assertEqual(m2.complete(MSGS, ctx(), Single(CLOUD), Limits()).content, text)
+
+    def test_connect_timeout_capped_by_step_deadline(self):
+        m = MockInferenceClient(faults={"*/a0": "connect_timeout"})
+        res = m.complete(MSGS, ctx(), EdgeFirst(EDGE, CLOUD),
+                         Limits(connect_timeout_s=5.0, step_deadline_s=1.0))
+        self.assertEqual(res.failure_reason, "deadline_exhausted")
+        self.assertEqual(len(res.attempts), 1)
+        r = res.attempts[0]
+        self.assertEqual((r.status, r.error_kind), ("aborted", "step_deadline"))
+        self.assertAlmostEqual(r.total_s, 1.0, places=6)
+        check_invariants(self, res.attempts)
+
+    def test_stream_idle_capped_by_step_deadline(self):
+        m = MockInferenceClient(answers={"*": "a b c d e f"}, faults={"*/a0": "stream_idle"})
+        res = m.complete(MSGS, ctx(), Single(CLOUD),
+                         Limits(stream_idle_s=10.0, step_deadline_s=2.0))
+        r = res.attempts[0]
+        self.assertEqual((r.status, r.error_kind), ("aborted", "step_deadline"))
+        self.assertAlmostEqual(r.total_s, 2.0, places=6)
+        self.assertEqual(r.content, "a b c")               # prefix received before the stall
+        check_invariants(self, res.attempts)
+
+    def test_no_attempt_exceeds_step_budget(self):
+        kinds = ["connect_timeout", "conn_reset", "http_503", "ttft_deadline",
+                 "read_timeout", "stream_cut", "stream_idle", None]
+        for budget in (0.003, 0.05, 0.5, 1.0, 3.0):
+            for kind in kinds:
+                faults = {"*/a0": kind} if kind else {}
+                m = MockInferenceClient(answers={"*": " ".join(["w"] * 40)}, faults=faults)
+                res = m.complete(MSGS, ctx(), EdgeFirst(EDGE, CLOUD),
+                                 Limits(step_deadline_s=budget))
+                spent = res.attempts[-1].t_end - res.attempts[0].t_start
+                self.assertLessEqual(spent, budget + 1e-6, (budget, kind))   # float epoch rounding
+                check_invariants(self, res.attempts)
+
+    def test_deadline_tie_is_deterministic(self):
+        m = MockInferenceClient(faults={"*/a0": "ttft_deadline"})
+        res = m.complete(MSGS, ctx(), EdgeFirst(EDGE, CLOUD),
+                         Limits(ttft_deadline_s=1.0, step_deadline_s=1.0))
+        self.assertEqual(res.attempts[0].error_kind, "step_deadline")
+        self.assertEqual(res.failure_reason, "deadline_exhausted")
+
+    def test_consecutive_steps_are_causally_ordered(self):
+        m = MockInferenceClient(start_time=1000.0)
+        planner = m.complete(MSGS, ctx(role="planner"), Single(CLOUD), Limits())
+        worker = m.complete(MSGS, ctx(role="worker"), Single(CLOUD), Limits())
+        self.assertGreaterEqual(worker.attempts[0].t_start, planner.attempts[-1].t_end)
+        self.assertEqual(m.now(ctx().workflow_id), worker.attempts[-1].t_end)
+
+    def test_clock_is_per_workflow_and_injectable(self):
+        m = MockInferenceClient(start_time=0.0)
+        a = ctx(task="gsm8k-0001")
+        m.complete(MSGS, a, Single(CLOUD), Limits())
+        b = m.complete(MSGS, ctx(task="gsm8k-0002"), Single(CLOUD), Limits())
+        self.assertEqual(b.attempts[0].t_start, 0.0)       # other workflows don't wait
+        before = m.now(a.workflow_id)
+        m.advance(a.workflow_id, 0.25)                     # runner-side time between steps
+        nxt = m.complete(MSGS, ctx(task="gsm8k-0001", role="checker"), Single(CLOUD), Limits())
+        self.assertAlmostEqual(nxt.attempts[0].t_start, before + 0.25, places=9)
+        with self.assertRaises(ValueError):
+            m.advance(a.workflow_id, -1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
