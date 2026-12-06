@@ -44,6 +44,12 @@ class TestValidateCLI(unittest.TestCase):
             "run_id": workflows[0]["run_id"],
             "started_utc": "2026-12-06T04:00:00Z",
             "ended_utc": "2026-12-06T04:01:00Z",
+            "expected_workflow_count": 1,
+            "record_counts": {name: len(rows) for name, rows in files.items()},
+            "endpoints": {
+                name: {"model_digest": "sha256:" + "a" * 64, "hardware_tier": name}
+                for name in ("edge_cpu", "cloud")
+            },
         }
 
         self.write_manifest()
@@ -131,6 +137,8 @@ class TestValidateCLI(unittest.TestCase):
 
     def test_missing_optional_fault_file(self):
         (self.root / "attempt_faults.jsonl").unlink()
+        del self.manifest["record_counts"]["attempt_faults.jsonl"]
+        self.write_manifest()
 
         self.assertEqual(self.cli().returncode, 0)
 
@@ -190,6 +198,24 @@ class TestValidateCLI(unittest.TestCase):
             "not been finalized",
             result.stderr,
         )
+
+    def test_manifest_detects_missing_workflow_and_malformed_metadata(self):
+        self.manifest["expected_workflow_count"] = 2
+        self.manifest["record_counts"]["grades.jsonl"] = 2
+        self.manifest["ended_utc"] = "not a timestamp"
+        del self.manifest["endpoints"]["cloud"]
+        self.manifest["endpoints"]["edge_cpu"]["model_digest"] = ""
+        self.write_manifest()
+        errors = "\n".join(validate_run_directory(self.root))
+        for message in ("expected_workflow_count", "record_counts", "ended_utc", "cloud", "model_digest"):
+            self.assertIn(message, errors)
+
+    def test_deeply_nested_input_has_clean_diagnostic(self):
+        (self.root / "grades.jsonl").write_text('{"value":' + "[" * 2000 + "0" + "]" * 2000 + '}\n')
+        result = self.cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("grades.jsonl:1:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_empty_run(self):
         for name in (

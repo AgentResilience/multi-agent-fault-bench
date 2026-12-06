@@ -88,7 +88,7 @@ def validate_attempt(r):
     # Identity invariants
     require(
         r["attempt_id"]
-        == f"{r['step_id']}/a{r['attempt_index']}",
+        == f"{r['step_id']}/a{int(r['attempt_index'])}",
         "attempt_id does not match step_id and index",
     )
 
@@ -193,6 +193,13 @@ def validate_attempt(r):
                 r["t_end"] - r["t_start"],
             ),
             "total_s inconsistent with timestamps",
+        )
+
+    if r["error_kind"] == "step_deadline":
+        require(
+            r["status"] == "aborted" and r["cancelled_by_client"]
+            and r["step_deadline_s"] is not None,
+            "attempt step_deadline lacks cancellation or a step budget",
         )
 
     require(
@@ -386,7 +393,7 @@ def validate_workflow(r):
     check_duration(r, "workflow")
 
     budget = r["workflow_deadline_s"]
-    measured = None if budget is None else r["total_s"] - budget <= TIME_TOLERANCE
+    measured = None if budget is None else r["total_s"] <= budget
     if r["deadline_met"] is not measured:
         errors.append("deadline_met disagrees with observed duration and budget")
 
@@ -425,12 +432,13 @@ SEMANTIC_VALIDATORS = {
 def validate_record(kind, record):
     """Return all detected errors for one record."""
 
-    if not finite_numbers(record):
-        return ["record contains NaN or infinity or an out-of-range number"]
+    try:
+        if not finite_numbers(record):
+            return ["record contains NaN or infinity or an out-of-range number"]
 
-    structural = list(
-        get_validator(kind).iter_errors(record)
-    )
+        structural = list(get_validator(kind).iter_errors(record))
+    except RecursionError:
+        return ["record is nested too deeply"]
 
     if structural:
         return [

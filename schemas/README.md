@@ -24,7 +24,7 @@ may overlap. A checker rejection permits one correction. A second rejection
 completes the execution path and remains a rejection. An invalid checker response
 fails execution while allowing a numerical grade on the latest successful worker
 output. A length-limited response keeps its finish reason and follows the same
-strict output parser. These interpretations should be confirmed in joint review.
+strict output parser.
 
 ## Validation
 
@@ -36,15 +36,16 @@ python -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Exit 0 means the requested checks passed. Exit 1 reports bad input or record
-invariants. Exit 2 reports CLI usage errors. Measured deadline overruns are
-retained and reported as warnings on otherwise valid runs. The workflow's
-`deadline_met` reflects measured elapsed time when a workflow budget exists.
-A logical step can exhaust its own deadline while the workflow budget remains.
+invariants. Exit 2 reports CLI usage errors. Measured overruns retain their
+attempts and candidate and require the workflow status `deadline_exceeded`.
+The workflow's `deadline_met` compares recorded elapsed time with the workflow
+budget. A logical step can exhaust its own deadline while the workflow budget
+remains.
 
 Use `validate_record(kind, row)` for structural and local semantic checks and
 `validate_run_records(attempts, workflows, grades, faults=None)` for joined
 records. Both return error lists. `validate_run_directory` also enforces strict
-UTF-8 JSON input with unique object keys and preliminary manifest checks by
+UTF-8 JSON input with unique object keys and finalized manifest checks by
 default. A missing fault file means evidence is unavailable. If present, it must
 cover every attempt. `--require-faults` requires that file.
 
@@ -59,11 +60,14 @@ events. Changing the fault key fails joined validation. See
 `tests/test_workflow_integration.py` for complete run examples, including
 a valid numerical grade with an invalid checker verdict.
 
-The manifest currently checks version, run identity and a nonblank
-`ended_utc` string. Coordinate timestamp format, configuration, code revision,
-model digests, hardware/software metadata, workload identity, seeds, fault
-configuration and final counts with the manifest writer before enforcing a
-complete contract. The legacy harness manifest is a separate format.
-Validation verifies content hashes and grade provenance. Prompt hashes,
-ground-truth dataset provenance and proxy event attribution require external
-evidence.
+A finalized manifest includes `schema_version`, `run_id`, and ISO 8601 UTC
+`started_utc` and `ended_utc` timestamps. Set `expected_workflow_count` from the
+submitted workload before execution, so missing workflow and grade pairs can
+be detected even when the remaining records agree. Set `record_counts` by exact
+JSONL filename, including the fault file when present. Under `endpoints`,
+record each observed endpoint's `model_digest` as a SHA-256 digest and its
+`hardware_tier` as a nonempty label.
+
+Verifying planned identities, model digests, ground truth against the pinned
+dataset, and proxy event attribution requires evidence from the experiment
+configuration and dataset.

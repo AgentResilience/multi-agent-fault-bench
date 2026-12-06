@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import warnings
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ._record_validation import finite_numbers, validate_record
@@ -27,13 +29,16 @@ def unique_object(pairs):
 
 
 def parse_json(text):
-    value = json.loads(
-        text,
-        parse_constant=reject_constant,
-        object_pairs_hook=unique_object,
-    )
-    if not finite_numbers(value):
-        raise ValueError("JSON contains a non-finite number")
+    try:
+        value = json.loads(
+            text,
+            parse_constant=reject_constant,
+            object_pairs_hook=unique_object,
+        )
+        if not finite_numbers(value):
+            raise ValueError("JSON contains a non-finite or out-of-range number")
+    except RecursionError as exc:
+        raise ValueError("JSON is nested too deeply") from exc
     return value
 
 
@@ -63,6 +68,70 @@ def read_jsonl(path):
         errors.append(f"{path.name}: {exc}")
 
     return records, errors
+
+
+def validate_manifest(manifest, records, counts):
+    from .inference import SCHEMA_VERSION
+
+    errors = []
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        errors.append("schema_version mismatch")
+    run_id = manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id or "/" in run_id:
+        errors.append("missing or invalid run_id")
+    else:
+        for kind, rows in records.items():
+            if any(row.get("run_id") != run_id for row in rows):
+                errors.append(f"{kind} run_id mismatch")
+
+    timestamps = {}
+    for key in ("started_utc", "ended_utc"):
+        try:
+            value = manifest.get(key)
+            if not isinstance(value, str) or "T" not in value:
+                raise ValueError
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() != timedelta(0):
+                raise ValueError
+            timestamps[key] = stamp
+        except ValueError:
+            errors.append(f"invalid {key} UTC timestamp" + (": run has not been finalized" if key == "ended_utc" else ""))
+    if timestamps.keys() == {"started_utc", "ended_utc"} and timestamps["ended_utc"] < timestamps["started_utc"]:
+        errors.append("ended_utc precedes started_utc")
+
+    expected = manifest.get("expected_workflow_count")
+    if type(expected) is not int or expected < 1:
+        errors.append("expected_workflow_count must be a positive integer")
+    elif expected != counts["workflows.jsonl"]:
+        errors.append(f"expected_workflow_count is {expected}, found {counts['workflows.jsonl']} workflows")
+
+    declared_counts = manifest.get("record_counts")
+    if not isinstance(declared_counts, dict):
+        errors.append("missing or invalid record_counts")
+    else:
+        for filename, count in counts.items():
+            declared = declared_counts.get(filename)
+            if type(declared) is not int or declared != count:
+                errors.append(f"record_counts for {filename} must equal {count}")
+        if "attempt_faults.jsonl" in declared_counts and "attempt_faults.jsonl" not in counts:
+            errors.append("record_counts declares a missing attempt_faults.jsonl")
+
+    endpoints = manifest.get("endpoints")
+    if not isinstance(endpoints, dict):
+        return errors + ["missing or invalid endpoints"]
+    observed = {row["endpoint"] for row in records["attempts"] if isinstance(row.get("endpoint"), str)}
+    for name in sorted(observed | endpoints.keys()):
+        metadata = endpoints.get(name)
+        if not isinstance(metadata, dict):
+            errors.append(f"missing or invalid metadata for endpoint {name}")
+            continue
+        digest = metadata.get("model_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"(?:sha256:)?[a-fA-F0-9]{64}", digest):
+            errors.append(f"endpoint {name} has an invalid model_digest")
+        tier = metadata.get("hardware_tier")
+        if not isinstance(tier, str) or not tier.strip():
+            errors.append(f"endpoint {name} has an invalid hardware_tier")
+    return errors
 
 
 def validate_run_directory(
@@ -116,8 +185,6 @@ def validate_run_directory(
         )
     )
 
-    # Preliminary manifest checks. The complete manifest
-    # contract will be finalized with its writer.
     if not records_only:
         path = root / "manifest.json"
 
@@ -131,40 +198,15 @@ def validate_run_directory(
                     "Expected a JSON object"
                 )
 
-            from mafb.inference import SCHEMA_VERSION
-
-            if manifest.get("schema_version") != SCHEMA_VERSION:
-                errors.append(
-                    "manifest.json: schema_version mismatch"
-                )
-
-            run_id = manifest.get("run_id")
-
-            if not isinstance(run_id, str) or not run_id:
-                errors.append(
-                    "manifest.json: missing or invalid run_id"
-                )
-            else:
-                for kind, rows in records.items():
-                    if any(
-                        row.get("run_id") != run_id
-                        for row in rows
-                    ):
-                        errors.append(
-                            f"manifest.json: {kind} run_id mismatch"
-                        )
-
-            if not isinstance(manifest.get("ended_utc"), str) or not manifest["ended_utc"].strip():
-                errors.append(
-                    "manifest.json: run has not been finalized"
-                )
+            counts = {filename: len(records[kind]) for kind, filename in files.items()}
+            if faults is not None:
+                counts[fault_path.name] = len(faults)
+            errors.extend(f"manifest.json: {error}" for error in validate_manifest(manifest, records, counts))
 
         except (OSError, UnicodeError, ValueError) as exc:
             errors.append(f"manifest.json: {exc}")
 
     if report_overruns and not errors:
-        from ._record_validation import TIME_TOLERANCE
-
         for workflow in records["workflows"]:
             records_with_budgets = [
                 (workflow, "workflow_id", "workflow_deadline_s"),
@@ -172,10 +214,10 @@ def validate_run_directory(
             ]
             for record, identity, limit in records_with_budgets:
                 budget = record[limit]
-                if budget is not None and record["total_s"] - budget > TIME_TOLERANCE:
+                if budget is not None and record["total_s"] > budget:
                     warnings.warn(
                         f"{record[identity]} exceeded {limit} by "
-                        f"{record['total_s'] - budget:.6f}s",
+                        f"{record['total_s'] - budget:.9g}s",
                         stacklevel=2,
                     )
     return errors
@@ -204,7 +246,7 @@ def main(argv=None):
     parser.add_argument(
         "--records-only",
         action="store_true",
-        help="Skip preliminary manifest validation",
+        help="Skip manifest validation",
     )
 
     args = parser.parse_args(argv)
@@ -233,7 +275,7 @@ def main(argv=None):
     if args.records_only:
         print("Manifest validation skipped")
     else:
-        print("Preliminary manifest checks satisfied")
+        print("Manifest checks satisfied")
 
     if not (args.run_dir / "attempt_faults.jsonl").exists():
         print("Fault evidence not yet available")

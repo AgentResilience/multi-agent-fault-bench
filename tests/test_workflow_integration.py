@@ -12,10 +12,10 @@ REJECT = "Check the arithmetic\nVERDICT: REJECT"
 ACCEPT = "VERDICT: ACCEPT"
 
 
-def fixture(path, *, task="gsm8k-0007", status="completed", reason=None, budget=30):
+def fixture(path, *, task="gsm8k-0007", repetition=0, status="completed", reason=None, budget=30):
     workflow = workflow_record()
-    wid = ids.workflow_id(workflow["run_id"], task, 0)
-    workflow.update(task_id=task, workflow_id=wid, steps=[], status=status,
+    wid = ids.workflow_id(workflow["run_id"], task, repetition)
+    workflow.update(task_id=task, workflow_id=wid, repetition=repetition, steps=[], status=status,
                     failure_reason=reason, workflow_deadline_s=budget,
                     final_answer=None, final_answer_step_id=None)
     workflow["strategy"] = "edge_first" if any(len(outputs) > 1 for _, outputs in path) else "edge_only"
@@ -98,7 +98,8 @@ class WorkflowIntegration(unittest.TestCase):
             ("invalid verdict", first + [("checker", ["ACCEPT"])],
              dict(status="failed", reason="invalid_verdict")),
             ("truncated", [("single", [("Calculation only",)])], {}),
-            ("observed overrun", [("single", [ANSWER])], dict(budget=.5)),
+            ("observed overrun", [("single", [ANSWER])],
+             dict(status="deadline_exceeded", reason="deadline_exhausted", budget=.5)),
         ]:
             with self.subTest(name=name):
                 self.assertEqual(validate_run_records(*fixture(path, **options)), [])
@@ -107,6 +108,58 @@ class WorkflowIntegration(unittest.TestCase):
         first = fixture([("single", [ANSWER])])
         second = fixture([("single", [ANSWER])], task="gsm8k-0008")
         self.assertEqual(validate_run_records(*(a + b for a, b in zip(first, second))), [])
+
+    def test_deadline_classification_requires_timing_evidence(self):
+        attempts, workflows, grades = fixture([("single", [])],
+                                                status="deadline_exceeded", reason="deadline_exhausted")
+        self.assertIn("no evidence of deadline exhaustion",
+                      "\n".join(validate_run_records(attempts, workflows, grades)))
+        self.assertIn("overrun must be classified",
+                      "\n".join(validate_run_records(*fixture([("single", [ANSWER])], budget=.5))))
+
+    def test_edge_first_cannot_silently_skip_fallback_or_continue_after_deadline(self):
+        attempts, workflows, grades = fixture([("single", [None])], status="failed", reason="inference_failed")
+        workflows[0]["strategy"] = attempts[0]["policy"] = "edge_first"
+        self.assertIn("missing cloud fallback", "\n".join(validate_run_records(attempts, workflows, grades)))
+
+        attempts, workflows, grades = fixture([("single", [None, ANSWER])])
+        attempts[0].update(status="aborted", error_kind="step_deadline",
+                           cancelled_by_client=True, step_deadline_s=1)
+        self.assertIn("fallback after step deadline", "\n".join(validate_run_records(attempts, workflows, grades)))
+
+    def test_repetitions_require_consistent_ground_truth(self):
+        attempts, workflows, grades = fixture([("single", [ANSWER])])
+        other_attempts, other_workflows, other_grades = fixture([("single", [ANSWER])], repetition=1)
+        other_grades[0].update(expected_answer="19", is_correct=False)
+        errors = validate_run_records(attempts + other_attempts, workflows + other_workflows, grades + other_grades)
+        self.assertIn("inconsistent expected answer", "\n".join(errors))
+
+    def test_integral_json_numbers_preserve_identity(self):
+        attempts, workflows, grades = fixture([("single", [ANSWER])])
+        attempts[0]["attempt_index"] = workflows[0]["repetition"] = 0.0
+        self.assertEqual(validate_run_records(attempts, workflows, grades), [])
+
+    def test_step_only_overrun_can_retain_successful_attempt(self):
+        attempts, workflows, grades = fixture([("single", [ANSWER])],
+                                                status="deadline_exceeded", reason="deadline_exhausted")
+        workflows[0]["steps"][0]["step_deadline_s"] = .5
+        attempts[0]["step_deadline_s"] = .5
+        self.assertEqual(validate_run_records(attempts, workflows, grades), [])
+
+    def test_dispatch_budget_cannot_exceed_step_budget(self):
+        attempts, workflows, grades = fixture([("single", [ANSWER])])
+        step = workflows[0]["steps"][0]
+        step["step_deadline_s"] = 2
+        attempts[0]["step_deadline_s"] = 2.25
+        self.assertIn("dispatched deadline exceeds step budget",
+                      "\n".join(validate_run_records(attempts, workflows, grades)))
+        attempts[0]["step_deadline_s"] = 1.75
+        self.assertEqual(validate_run_records(attempts, workflows, grades), [])
+
+    def test_deadline_met_uses_recorded_duration_without_rounding_up_budget(self):
+        attempts, workflows, grades = fixture([("single", [ANSWER])], budget=.9999995)
+        workflows[0]["deadline_met"] = True
+        self.assertIn("deadline_met disagrees", "\n".join(validate_run_records(attempts, workflows, grades)))
 
     def test_corrupt_runs(self):
         path = [("planner", ["Plan"]), ("worker", [ANSWER]), ("checker", [REJECT]),

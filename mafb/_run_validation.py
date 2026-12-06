@@ -6,6 +6,11 @@ from ._record_validation import TIME_TOLERANCE, validate_record
 from ._output import extract_prediction, parse_verdict
 
 
+def overran(record, limit):
+    budget = record[limit]
+    return budget is not None and record["total_s"] > budget
+
+
 def validate_run_records(
     attempts,
     workflows,
@@ -84,6 +89,7 @@ def validate_run_records(
     )
 
     referenced_attempts = set()
+    expected_answers = {}
 
     for workflow in workflows:
         wid = workflow["workflow_id"]
@@ -91,7 +97,7 @@ def validate_run_records(
         expected_wid = (
             f"{workflow['run_id']}/"
             f"{workflow['task_id']}/"
-            f"r{workflow['repetition']}"
+            f"r{int(workflow['repetition'])}"
         )
 
         require(
@@ -113,6 +119,8 @@ def validate_run_records(
         verdict = None
         semantic_retries = 0
         physical_attempt_count = 0
+        step_deadline_hit = False
+        edge_endpoint = None
 
         # Allow valid prefixes when a workflow fails.
         roles = [step["role"] for step in steps]
@@ -167,6 +175,14 @@ def validate_run_records(
             )
 
             previous_end = step["t_end"]
+            step_overrun = overran(step, "step_deadline_s")
+            step_deadline_hit |= step_overrun
+            if step_overrun:
+                require(position == len(steps) - 1, f"{sid}: execution continued after step overrun")
+            workflow_budget = workflow["workflow_deadline_s"]
+            if (workflow_budget is not None
+                    and step["t_end"] - workflow["t_start"] - workflow_budget > TIME_TOLERANCE):
+                require(position == len(steps) - 1, f"{sid}: execution continued after workflow overrun")
 
             if role == "worker" and role_index == 1:
                 require(verdict == "reject", f"{sid}: correction requires checker rejection")
@@ -264,6 +280,10 @@ def validate_run_records(
                     index < len(allowed) and attempt["endpoint"] in allowed[index],
                     f"{aid}: endpoint disagrees with strategy and attempt index",
                 )
+                if attempt["endpoint"] in {"edge_cpu", "edge_gpu"}:
+                    if edge_endpoint is None:
+                        edge_endpoint = attempt["endpoint"]
+                    require(attempt["endpoint"] == edge_endpoint, f"{aid}: edge endpoint changed within workflow")
 
                 require(
                     attempt["policy"] == expected_policy,
@@ -285,10 +305,18 @@ def validate_run_records(
             physical_attempt_count += len(
                 step["attempt_ids"]
             )
+            if step_attempts and step["step_deadline_s"] is not None:
+                dispatched_budget = step_attempts[0]["step_deadline_s"]
+                if dispatched_budget is not None:
+                    require(
+                        dispatched_budget <= step["step_deadline_s"],
+                        f"{sid}: dispatched deadline exceeds step budget",
+                    )
 
             for first, second in zip(
                 step_attempts, step_attempts[1:]
             ):
+                require(first["error_kind"] != "step_deadline", f"{sid}: fallback after step deadline")
                 require(
                     first["status"] != "ok",
                     f"{sid}: fallback after successful attempt",
@@ -304,6 +332,11 @@ def validate_run_records(
                     first["prompt_sha256"]
                     == second["prompt_sha256"],
                     f"{sid}: fallback changed the prompt",
+                )
+                require(
+                    (first["max_tokens"], first["temperature"])
+                    == (second["max_tokens"], second["temperature"]),
+                    f"{sid}: fallback changed generation settings",
                 )
 
             if workflow["strategy"] != "edge_first":
@@ -370,6 +403,25 @@ def validate_run_records(
                         == "deadline_exhausted",
                         f"{sid}: failed without an attempt",
                     )
+                if step["failure_reason"] == "deadline_exhausted":
+                    step_budget = step["step_deadline_s"]
+                    workflow_budget = workflow["workflow_deadline_s"]
+                    exhausted = (
+                        (last is not None and last["error_kind"] == "step_deadline"
+                         and last["t_end"] - step_attempts[0]["t_start"] + TIME_TOLERANCE
+                         >= last["step_deadline_s"])
+                        or (step_budget is not None and step["total_s"] + TIME_TOLERANCE >= step_budget)
+                        or (workflow_budget is not None
+                            and step["t_end"] - workflow["t_start"] + TIME_TOLERANCE >= workflow_budget)
+                    )
+                    require(exhausted, f"{sid}: no evidence of deadline exhaustion")
+                    step_deadline_hit |= exhausted
+                else:
+                    require(last is None or last["error_kind"] != "step_deadline",
+                            f"{sid}: attempt deadline disagrees with step failure")
+                    if workflow["strategy"] == "edge_first" and step["failure_reason"] == "all_attempts_failed":
+                        require(len(step_attempts) == 2 or step_overrun
+                                or overran(workflow, "workflow_deadline_s"), f"{sid}: missing cloud fallback")
 
         require(
             semantic_retries
@@ -386,6 +438,8 @@ def validate_run_records(
         status = workflow["status"]
         last_step = steps[-1] if steps else None
         failed_step = last_step and last_step["status"] == "failed"
+        if workflow["deadline_met"] is False or step_deadline_hit:
+            require(status == "deadline_exceeded", f"{wid}: overrun must be classified as deadline_exceeded")
         require(verdict == workflow["checker_verdict"], f"{wid}: checker verdict disagrees with output")
         if status == "completed" and roles != ["single"]:
             require(
@@ -402,8 +456,7 @@ def validate_run_records(
         if status == "deadline_exceeded":
             require(
                 failure == "deadline_exhausted"
-                and (workflow["deadline_met"] is False or
-                     (failed_step and last_step["failure_reason"] == "deadline_exhausted")),
+                and (workflow["deadline_met"] is False or step_deadline_hit),
                 f"{wid}: inconsistent deadline failure classification",
             )
 
@@ -456,6 +509,9 @@ def validate_run_records(
                     grade[key] == workflow[key],
                     f"{wid}: grade {key} mismatch",
                 )
+            expected = Decimal(grade["expected_answer"])
+            require(expected_answers.setdefault(workflow["task_id"], expected) == expected,
+                    f"{wid}: inconsistent expected answer for task {workflow['task_id']}")
 
             require(
                 (
