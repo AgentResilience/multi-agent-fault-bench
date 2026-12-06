@@ -49,9 +49,22 @@ class MockWorkflowIntegration(unittest.TestCase):
             "run_id": "run",
             "started_utc": "2004-01-10T13:37:04Z",
             "ended_utc": "2004-01-10T13:38:04Z",
+            "code_commit": "a" * 40,
+            "code_dirty": False,
+            "config_sha256": ids.sha256_text("mock config"),
+            "fault_config_sha256": ids.sha256_text("mock faults"),
+            "seed": 0,
+            "fault_protocol": "mock-v1",
+            "prompt_version": "test-v1",
+            "task_set_sha256": ids.sha256_text("mock tasks"),
             "endpoints": {
-                name: {"model_digest": ids.sha256_text("mock"), "hardware_tier": name}
-                for name in {attempt["endpoint"] for attempt in attempts}
+                attempt["endpoint"]: {
+                    "model": attempt["model"],
+                    "model_digest": ids.sha256_text("mock"),
+                    "backend_version": "test",
+                    "hardware_tier": attempt["endpoint"],
+                }
+                for attempt in attempts
             },
             "expected_workflow_count": len(tasks),
             "record_counts": dict(zip(files, map(len, (attempts, workflows, grades)))),

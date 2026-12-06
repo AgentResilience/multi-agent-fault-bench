@@ -12,6 +12,7 @@ from typing import Callable
 
 from . import agents
 from ._output import parse_verdict
+from ._record_validation import TIME_TOLERANCE
 from .evaluator import EVALUATOR_VERSION, evaluate, extract_ground_truth
 from .inference import (
     SCHEMA_VERSION, EdgeFirst, Endpoint, InferenceClient, Limits, MockInferenceClient,
@@ -130,7 +131,7 @@ def run_workflow(
             status, failure = "failed", "inference_failed"
         elif not ok:
             raise ValueError(f"{sid} returned no recognized failure reason")
-        if ((budget is not None and end - step_start > budget)
+        if ((budget is not None and end - step_start - budget > TIME_TOLERANCE)
                 or (workflow_deadline_s is not None
                     and end - clock_start > workflow_deadline_s)):
             status, failure = "deadline_exceeded", "deadline_exhausted"

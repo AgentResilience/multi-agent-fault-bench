@@ -8,6 +8,7 @@ from threading import Barrier, local
 import unittest
 from unittest.mock import patch
 
+from mafb._record_validation import TIME_TOLERANCE
 from mafb.inference import AttemptRecord, EdgeFirst, Endpoint, Limits, Single, StepResult, ids
 from mafb.tasks import Task, load_answers, load_tasks
 from mafb.validate import validate_run_directory, validate_run_records
@@ -124,6 +125,24 @@ class TestWorkflowRunner(unittest.TestCase):
         self.assertTrue(workflow["deadline_met"])
         self.assertEqual(workflow["final_answer"], ANSWER)
         self.assertTrue(grade_workflow(workflow, REFERENCE)["is_correct"])
+
+    def test_step_overrun_rounding_preserves_elapsed_time(self):
+        for margin, status in (
+            (TIME_TOLERANCE / 2, "completed"),
+            (TIME_TOLERANCE * 2, "deadline_exceeded"),
+        ):
+            with self.subTest(margin=margin):
+                client = Scripted([[ANSWER]])
+                workflow = run_workflow(
+                    client, TASK, "run", 0, Single(EDGE), single=True,
+                    limits=Limits(step_deadline_s=1 - margin), workflow_deadline_s=5,
+                    clock=client.clock,
+                )
+                self.assertEqual(workflow["status"], status)
+                self.assertTrue(workflow["deadline_met"])
+                self.assertEqual(workflow["total_s"], 1)
+                self.assertEqual(workflow["steps"][0]["total_s"], 1)
+                self.assertEqual(workflow["final_answer"], ANSWER)
 
     def test_prompt_time_is_charged_before_dispatch(self):
         from mafb.workflow import Prompts
