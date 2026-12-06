@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, local
 import unittest
+from unittest.mock import patch
 
 from mafb.inference import AttemptRecord, EdgeFirst, Endpoint, Limits, Single, StepResult, ids
 from mafb.tasks import Task, load_answers, load_tasks
@@ -100,6 +101,105 @@ class TestWorkflowRunner(unittest.TestCase):
         self.assertIsNone(workflow["checker_verdict"])
         self.assertEqual(workflow["final_answer_step_id"], workflow["steps"][1]["step_id"])
         self.assertTrue(grade["is_correct"])
+
+    def test_failed_checker_preserves_worker_output_and_failure(self):
+        for replies, candidate_index in [
+            ([["Plan"], [ANSWER], [None]], 1),
+            ([["Plan"], ["FINAL_ANSWER: 17"], [REJECT], [ANSWER], [None]], 3),
+        ]:
+            with self.subTest(candidate_index=candidate_index):
+                _, workflow, grade = self.execute(replies)
+                self.assertEqual((workflow["status"], workflow["failure_reason"]),
+                                 ("failed", "inference_failed"))
+                self.assertEqual(workflow["final_answer_step_id"], workflow["steps"][candidate_index]["step_id"])
+                self.assertTrue(grade["is_correct"])
+
+    def test_step_only_overrun_ends_workflow_and_preserves_candidate(self):
+        client = Scripted([[ANSWER]])
+        workflow = run_workflow(client, TASK, "run", 0, Single(EDGE), single=True,
+                                limits=Limits(step_deadline_s=.5), workflow_deadline_s=5,
+                                clock=client.clock)
+        self.assertEqual(client.calls[0][2].step_deadline_s, .5)
+        self.assertEqual(workflow["status"], "deadline_exceeded")
+        self.assertTrue(workflow["deadline_met"])
+        self.assertEqual(workflow["final_answer"], ANSWER)
+        self.assertTrue(grade_workflow(workflow, REFERENCE)["is_correct"])
+
+    def test_prompt_time_is_charged_before_dispatch(self):
+        from mafb.workflow import Prompts
+
+        for prompt_time, expected in [(1, .5), (1.5, None)]:
+            with self.subTest(prompt_time=prompt_time):
+                client = Scripted([[ANSWER]])
+
+                def prompt(question):
+                    client.now += prompt_time
+                    return [{"role": "user", "content": question}]
+
+                workflow = run_workflow(client, TASK, "run", 0, Single(EDGE), single=True,
+                                        prompts=Prompts(single=prompt), clock=client.clock,
+                                        limits=Limits(step_deadline_s=1.5), workflow_deadline_s=2)
+                self.assertEqual([call[2].step_deadline_s for call in client.calls],
+                                 [] if expected is None else [expected])
+                self.assertEqual(workflow["status"], "deadline_exceeded")
+
+    def test_real_workflow_clock_uses_elapsed_time_with_epoch_anchor(self):
+        client = Scripted([])
+        with patch("mafb.workflow.time", side_effect=[100, 40, 30, 20]), \
+             patch("mafb.workflow.monotonic", side_effect=[10, 10, 10.25, 10.5], create=True):
+            workflow = run_workflow(client, TASK, "run", 0, Single(EDGE), workflow_deadline_s=0)
+        self.assertEqual(client.calls, [])
+        self.assertEqual((workflow["t_start"], workflow["t_end"], workflow["total_s"]), (100, 100.5, .5))
+
+    def test_batch_metrics_use_all_submitted_workflows_for_reliability(self):
+        scripts = {
+            "completed": [["Plan"], [ANSWER], [REJECT], [ANSWER], [REJECT]],
+            "salvaged": [["Plan"], [ANSWER], [None]],
+            "failed": [[None]],
+            "wrong": [["Plan"], ["Wrong"], [ACCEPT]],
+        }
+        clients = iter(Scripted(replies) for replies in scripts.values())
+        thread = local()
+
+        def create():
+            thread.client = next(clients)
+            return thread.client
+
+        with TemporaryDirectory() as tmp:
+            result = run_batch(create, [replace(TASK, task_id=key) for key in scripts],
+                               dict.fromkeys(scripts, REFERENCE), tmp, "run", Single(EDGE),
+                               workflow_deadline_s=10, clock=lambda: thread.client.clock())
+        self.assertEqual(result["completed_accuracy"], .5)
+        self.assertEqual(result["salvaged_answer_accuracy"], 1)
+        self.assertEqual(result["correct_completion_within_deadline_rate"], .25)
+
+    def test_batch_stops_dispatching_after_error_but_logs_in_flight_result(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            barrier = Barrier(2)
+            invoked = []
+            thread = local()
+
+            class OneFailure(Scripted):
+                def complete(self, messages, ctx, *options):
+                    invoked.append(ctx.task_id)
+                    barrier.wait(timeout=3)
+                    if ctx.task_id == "fails":
+                        raise RuntimeError("client failure")
+                    return super().complete(messages, ctx, *options)
+
+            def create():
+                thread.client = OneFailure([[ANSWER]])
+                return thread.client
+
+            keys = ("fails", "in-flight", "undispatched")
+            with self.assertRaisesRegex(RuntimeError, "client failure"):
+                run_batch(create, [replace(TASK, task_id=key) for key in keys],
+                          dict.fromkeys(keys, REFERENCE), root, "run", Single(EDGE),
+                          single=True, concurrency=2, clock=lambda: thread.client.clock())
+            self.assertCountEqual(invoked, keys[:2])
+            for filename in ("workflows.jsonl", "grades.jsonl"):
+                self.assertEqual(json.loads((root / filename).read_text())["task_id"], "in-flight")
 
     def test_client_owns_fallback(self):
         policy = EdgeFirst(EDGE, CLOUD)

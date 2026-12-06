@@ -1,16 +1,16 @@
 """Bounded workflow execution on the shared synchronous inference protocol."""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import Callable
 
 from . import agents
 from ._output import parse_verdict
-from ._record_validation import TIME_TOLERANCE
 from .evaluator import EVALUATOR_VERSION, evaluate, extract_ground_truth
 from .inference import SCHEMA_VERSION, EdgeFirst, InferenceClient, Limits, StepContext, ids
 from .tasks import Task
@@ -49,7 +49,7 @@ def _strategy(policy):
 def run_workflow(
     client: InferenceClient, task: Task, run_id, repetition, policy, *,
     single=False, limits=Limits(), workflow_deadline_s=None,
-    prompts=Prompts(), generation=None, clock=time,
+    prompts=Prompts(), generation=None, clock=None,
 ):
     """Return one finalized workflow record. The client owns attempt logging."""
     if not run_id or not task.task_id or type(repetition) is not int or repetition < 0:
@@ -59,7 +59,12 @@ def run_workflow(
             raise ValueError("Deadlines must be finite and nonnegative")
     strategy = _strategy(policy)
     workflow_id = ids.workflow_id(run_id, task.task_id, repetition)
-    start = clock()
+    if clock is None:
+        clock = monotonic
+        clock_start = clock()
+        start = time()
+    else:
+        clock_start = start = clock()
     steps = []
     status, failure = "completed", None
     candidate = candidate_step = verdict = None
@@ -71,16 +76,16 @@ def run_workflow(
         step_start = clock()
         budget = limits.step_deadline_s
         if workflow_deadline_s is not None:
-            remaining = max(0, workflow_deadline_s - (step_start - start))
+            remaining = max(0, workflow_deadline_s - (step_start - clock_start))
             budget = remaining if budget is None else min(remaining, budget)
         result = None
         if budget != 0:
             messages = build_messages()
+            ctx = StepContext(run_id, workflow_id, task.task_id, sid, role, retry_of)
+            settings = generation.get(role, Generation()) if generation else Generation()
             elapsed = clock() - step_start
             effective = None if budget is None else max(0, budget - elapsed)
             if effective != 0:
-                ctx = StepContext(run_id, workflow_id, task.task_id, sid, role, retry_of)
-                settings = generation.get(role, Generation()) if generation else Generation()
                 result = client.complete(
                     messages, ctx, policy, replace(limits, step_deadline_s=effective),
                     settings.max_tokens, settings.temperature,
@@ -94,7 +99,8 @@ def run_workflow(
             raise ValueError(f"{sid} returned success without a candidate and attempt")
         steps.append(dict(
             step_id=sid, role=role, semantic_retry_of=retry_of,
-            t_start=step_start, t_end=end, total_s=end - step_start,
+            t_start=start + (step_start - clock_start), t_end=start + (end - clock_start),
+            total_s=end - step_start,
             step_deadline_s=budget, status="ok" if ok else "failed", failure_reason=reason,
             attempt_ids=[attempt.attempt_id for attempt in attempts],
             served_by=result.served_by if ok else None,
@@ -106,7 +112,9 @@ def run_workflow(
             status, failure = "failed", "inference_failed"
         elif not ok:
             raise ValueError(f"{sid} returned no recognized failure reason")
-        if workflow_deadline_s is not None and end - start - workflow_deadline_s > TIME_TOLERANCE:
+        if ((budget is not None and end - step_start > budget)
+                or (workflow_deadline_s is not None
+                    and end - clock_start > workflow_deadline_s)):
             status, failure = "deadline_exceeded", "deadline_exhausted"
         return result.content if ok else None
 
@@ -143,13 +151,14 @@ def run_workflow(
                 break
 
     end = clock()
-    measured = None if workflow_deadline_s is None else end - start - workflow_deadline_s <= TIME_TOLERANCE
+    elapsed = end - clock_start
+    measured = None if workflow_deadline_s is None else elapsed <= workflow_deadline_s
     if measured is False:
         status, failure = "deadline_exceeded", "deadline_exhausted"
     return dict(
         schema_version=SCHEMA_VERSION, run_id=run_id, task_id=task.task_id,
         workflow_id=workflow_id, repetition=repetition, strategy=strategy,
-        t_start=start, t_end=end, total_s=end - start, workflow_deadline_s=workflow_deadline_s,
+        t_start=start, t_end=start + elapsed, total_s=elapsed, workflow_deadline_s=workflow_deadline_s,
         deadline_met=measured, status=status, failure_reason=failure, steps=steps,
         semantic_retry_count=semantic_retries, checker_verdict=verdict,
         final_answer=candidate, final_answer_step_id=candidate_step,
@@ -173,8 +182,8 @@ def grade_workflow(workflow, ground_truth):
 
 def run_batch(client_factory, tasks, answers, output_dir, run_id, policy, *,
               concurrency=1, repetitions=1, **workflow_options):
-    """Execute a bounded batch and append each finalized pair to new log files."""
-    if min(concurrency, repetitions) < 1:
+    """Append finalized pairs to new log files and return batch metrics."""
+    if any(type(value) is not int or value < 1 for value in (concurrency, repetitions)):
         raise ValueError("Concurrency and repetitions must be positive")
     tasks = list(tasks)
     keys = {task.task_id for task in tasks}
@@ -184,7 +193,9 @@ def run_batch(client_factory, tasks, answers, output_dir, run_id, policy, *,
         extract_ground_truth(answer)
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
-    jobs = [(task, rep) for task in tasks for rep in range(repetitions)]
+    jobs = ((task, rep) for task in tasks for rep in range(repetitions))
+    submitted = len(tasks) * repetitions
+    completed = completed_correct = salvaged = salvaged_correct = deadline_correct = 0
 
     def execute(job):
         task, rep = job
@@ -196,8 +207,45 @@ def run_batch(client_factory, tasks, answers, output_dir, run_id, policy, *,
     with outputs[0].open("x", encoding="utf-8") as workflows, \
          outputs[1].open("x", encoding="utf-8") as grades, \
          ThreadPoolExecutor(max_workers=concurrency) as pool:
-        for workflow in pool.map(execute, jobs):
+        pending = deque(pool.submit(execute, next(jobs)) for _ in range(min(concurrency, submitted)))
+        failure = None
+        while pending:
+            try:
+                workflow = pending.popleft().result()
+            except Exception as exc:
+                # Preserve results from jobs already dispatched before the error.
+                if failure is None:
+                    failure = exc
+                continue
             grade = grade_workflow(workflow, answers[workflow["task_id"]])
             for log, record in ((workflows, workflow), (grades, grade)):
                 log.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
                 log.flush()
+            correct = grade["is_correct"] is True
+            if workflow["status"] == "completed":
+                completed += 1
+                completed_correct += correct
+                deadline_correct += correct and workflow["deadline_met"] is True
+            elif workflow["final_answer"] is not None:
+                salvaged += 1
+                salvaged_correct += correct
+            if failure is None:
+                job = next(jobs, None)
+                if job is not None:
+                    pending.append(pool.submit(execute, job))
+        if failure is not None:
+            raise failure
+
+    return {
+        "submitted_workflows": submitted,
+        "completed_workflows": completed,
+        "correct_completed_workflows": completed_correct,
+        "salvaged_answers": salvaged,
+        "correct_salvaged_answers": salvaged_correct,
+        "correct_completions_within_deadline": deadline_correct,
+        "completed_accuracy": completed_correct / completed if completed else None,
+        "salvaged_answer_accuracy": salvaged_correct / salvaged if salvaged else None,
+        "correct_completion_within_deadline_rate": (
+            deadline_correct / submitted if workflow_options.get("workflow_deadline_s") is not None else None
+        ),
+    }

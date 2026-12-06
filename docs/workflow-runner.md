@@ -16,18 +16,28 @@ numerical grade are separate fields across the linked records.
 
 Workflow budgets cover prompt construction and dispatch. The client receives
 the remaining budget capped by the step limit. The runner cannot interrupt a
-synchronous call. A measured overrun retains the observed attempt and candidate
-and ends the workflow. Use a clock that shares the attempt telemetry epoch.
-Deterministic clients can advance a shared per-workflow clock.
+synchronous call. Exceeding either budget retains the observed attempt and
+candidate and ends the workflow with `deadline_exceeded`. The default clock
+uses monotonic elapsed time and anchors logged timestamps to the Unix epoch.
+An injected clock must share the attempt telemetry timeline.
 
 `run_batch` takes a client factory, tasks, separate answers, an output directory,
 a run ID and an inference policy. It bounds simultaneous workflows by
 `concurrency`, uses one client per workflow and writes finalized records in
 input order. Configure the factory's clients to use a shared, concurrency-safe
 attempt sink. The experiment owner owns the sink lifecycle and manifest.
-The runner creates exclusive workflow and grade logs and flushes each row. If
-execution is interrupted between the two writes, directory validation detects
-the incomplete pair. Use a fresh output directory for a retry.
+The runner creates exclusive workflow and grade logs and flushes each row.
+When a client raises, the runner stops submitting jobs as soon as it observes
+the error, writes finalized results from jobs already in flight, and propagates
+the error. Directory validation detects an incomplete pair if execution is
+interrupted between the two writes. Use a fresh output directory for a retry.
+
+The return value reports completed accuracy over completed workflows and
+salvaged-answer accuracy over noncompleted workflows with a retained candidate.
+The primary reliability measure divides correct completions within the workflow
+deadline by all submitted workflows. A batch without a workflow deadline
+returns a null reliability rate. A second rejection counts as completed and
+the independent numerical grade determines whether the answer was correct.
 
 ## Dataset preparation
 
@@ -50,8 +60,6 @@ reason. Any change to prompt wording, parsing or generation defaults should
 be evaluated separately on pilot inputs. This draft ran no model probes or
 reserved-subset evaluations.
 
-The PR1 mock revision still reconstructs multiline text and uses a simulated
-clock local to each call. Runner integration waits for the shared inference
-client to preserve line breaks, respect deadlines and agree on a clock.
-Confirm with the schema reviewers how partial workflows, deadline outcomes and
-final rejected candidates are interpreted before starting experiments.
+The mock in the current base reconstructs multiline text and simulates each
+call separately. After PR1 integration, use the mock's `now(workflow_id)` and
+`advance(workflow_id, seconds)` for simulated workflow timing.
