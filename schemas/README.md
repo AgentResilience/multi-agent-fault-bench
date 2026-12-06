@@ -1,6 +1,6 @@
 # Experimental records
 
-The Draft 2020-12 schemas define version 0.3. Attempts, workflows and grades carry
+The Draft 2020-12 schemas define version 0.2. Attempts, workflows and grades carry
 the version declared by the inference interface. Fault rows inherit the run's
 version. Schema changes should update the changelog, compatibility tests and the
 shared version when breaking existing readers.
@@ -40,7 +40,9 @@ invariants. Exit 2 reports CLI usage errors. Measured overruns retain their
 attempts and candidate and require the workflow status `deadline_exceeded`.
 The workflow's `deadline_met` compares recorded elapsed time with the workflow
 budget. A logical step can exhaust its own deadline while the workflow budget
-remains.
+remains. An exhausted workflow or logical step can record a zero budget and
+an empty attempt list. Limits on dispatched attempts are strictly positive
+when present.
 
 Use `validate_record(kind, row)` for structural and local semantic checks and
 `validate_run_records(attempts, workflows, grades, faults=None)` for joined

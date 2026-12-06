@@ -117,6 +117,14 @@ class TestAttemptSchema(unittest.TestCase):
     def test_successful_attempt(self):
         ATTEMPT_VALIDATOR.validate(self.record)
 
+    def test_dispatched_attempt_limits_match_positive_limits_contract(self):
+        for field in ("ttft_deadline_s", "stream_idle_s", "step_deadline_s",
+                      "read_timeout_s", "connect_timeout_s"):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    Limits(**{field: 0})
+                self.assertFalse(ATTEMPT_VALIDATOR.is_valid(dict(self.record, **{field: 0})))
+
     def test_fallback_attempts(self):
         records = make_attempts("conn_reset")
         self.assertEqual(len(records), 2)

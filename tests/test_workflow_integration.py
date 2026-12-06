@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import asdict
 
-from mafb.inference import AttemptRecord, ids
+from mafb.inference import SCHEMA_VERSION, AttemptRecord, ids
 from mafb.validate import validate_run_records
 from test_workflow_schemas import grade_record, workflow_record
 
@@ -38,7 +38,7 @@ def fixture(path, *, task="gsm8k-0007", repetition=0, status="completed", reason
             success = output is not None
             aid = ids.attempt_id(sid, index)
             last = AttemptRecord(
-                schema_version="0.3", run_id=workflow["run_id"], workflow_id=wid,
+                schema_version=SCHEMA_VERSION, run_id=workflow["run_id"], workflow_id=wid,
                 task_id=task, step_id=sid, role=role, semantic_retry_of=retry,
                 attempt_index=index, attempt_id=aid, fault_key=ids.fault_key(aid, workflow["run_id"]),
                 policy="edge_first" if workflow["strategy"] == "edge_first" else "single",

@@ -1,6 +1,6 @@
 # Schema changelog
 
-## 0.3
+## 0.2
 
 Initial machine-readable schemas corresponding to the
 shared inference types introduced in PR #1.
@@ -12,9 +12,6 @@ shared inference types introduced in PR #1.
 - Distinct reported and computed token counts.
 - Explicit execution limits and outcome classifications.
 - Structural validation using JSON Schema Draft 2020-12.
-
-The earlier design documents described schema version 0.2.
-Version 0.3 follows the shared AttemptRecord implementation.
 
 ### Workflow and grade records
 
