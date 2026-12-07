@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MAFB Workflow Record",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "0.2"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repetition": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "strategy": {
+      "enum": [
+        "edge_only",
+        "cloud_only",
+        "edge_first"
+      ]
+    },
+    "t_start": {
+      "type": "number",
+      "minimum": 0
+    },
+    "t_end": {
+      "type": "number",
+      "minimum": 0
+    },
+    "total_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "workflow_deadline_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "deadline_met": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "failed",
+        "deadline_exceeded"
+      ]
+    },
+    "failure_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "inference_failed",
+            "deadline_exhausted",
+            "invalid_verdict"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "role": {
+            "enum": [
+              "planner",
+              "worker",
+              "checker",
+              "single"
+            ]
+          },
+          "semantic_retry_of": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "t_start": {
+            "type": "number",
+            "minimum": 0
+          },
+          "t_end": {
+            "type": "number",
+            "minimum": 0
+          },
+          "total_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "step_deadline_s": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "failed"
+            ]
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "all_attempts_failed",
+                  "deadline_exhausted"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attempt_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true,
+            "maxItems": 2
+          },
+          "served_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "stop",
+                  "length"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "attempt_ids",
+          "failure_reason",
+          "finish_reason",
+          "role",
+          "semantic_retry_of",
+          "served_by",
+          "status",
+          "step_deadline_s",
+          "step_id",
+          "t_end",
+          "t_start",
+          "total_s"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 5
+    },
+    "semantic_retry_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "checker_verdict": {
+      "anyOf": [
+        {
+          "enum": [
+            "accept",
+            "reject",
+            "invalid"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "final_answer": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "final_answer_step_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "checker_verdict",
+    "deadline_met",
+    "failure_reason",
+    "final_answer",
+    "final_answer_step_id",
+    "repetition",
+    "run_id",
+    "schema_version",
+    "semantic_retry_count",
+    "status",
+    "steps",
+    "strategy",
+    "t_end",
+    "t_start",
+    "task_id",
+    "total_s",
+    "workflow_deadline_s",
+    "workflow_id"
+  ],
+  "additionalProperties": false
+}

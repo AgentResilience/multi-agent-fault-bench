@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MAFB Independent Grade Record",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "0.2"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_answer": {
+      "type": "string",
+      "pattern": "^-?[0-9]+(?:\\.[0-9]+)?$"
+    },
+    "extracted_answer": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^-?[0-9]+(?:\\.[0-9]+)?$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parse_status": {
+      "enum": [
+        "ok",
+        "unparseable",
+        "not_evaluated"
+      ]
+    },
+    "is_correct": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evaluator_version": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "evaluator_version",
+    "expected_answer",
+    "extracted_answer",
+    "is_correct",
+    "parse_status",
+    "run_id",
+    "schema_version",
+    "task_id",
+    "workflow_id"
+  ],
+  "additionalProperties": false
+}

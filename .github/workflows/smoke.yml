@@ -10,5 +10,6 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Validate schema compatibility and complete run fixtures
+        run: python -m unittest discover -s tests -p "test_*.py" -v
       - run: python tests/smoke_test.py

@@ -2,3 +2,5 @@ requests
 numpy
 matplotlib
 pandas
+
+jsonschema>=4.18,<5

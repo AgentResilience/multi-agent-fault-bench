@@ -1,0 +1,468 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MAFB Attempt Record",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "0.2"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "role": {
+      "enum": [
+        "planner",
+        "worker",
+        "checker",
+        "single"
+      ]
+    },
+    "semantic_retry_of": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "attempt_index": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fault_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy": {
+      "enum": [
+        "single",
+        "edge_first"
+      ]
+    },
+    "endpoint": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "retry_reason": {
+      "enum": [
+        "none",
+        "endpoint_fallback"
+      ]
+    },
+    "ttft_deadline_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stream_idle_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "read_timeout_s": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "connect_timeout_s": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "step_deadline_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "temperature": {
+      "type": "number",
+      "minimum": 0
+    },
+    "prompt_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "t_start": {
+      "type": "number",
+      "minimum": 0
+    },
+    "t_headers": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "t_first_token": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "t_last_token": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "t_end": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ttft_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "total_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tpot_s": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tpot_basis": {
+      "anyOf": [
+        {
+          "enum": [
+            "reported_tokens",
+            "chunks"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "aborted",
+        "transport_error",
+        "http_error",
+        "protocol_error"
+      ]
+    },
+    "error_kind": {
+      "anyOf": [
+        {
+          "anyOf": [
+            {
+              "enum": [
+                "ttft_deadline",
+                "stream_idle",
+                "step_deadline",
+                "read_timeout",
+                "connect_timeout",
+                "conn_refused",
+                "conn_reset",
+                "stream_cut",
+                "stream_incomplete",
+                "bad_json"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^http_[1-5][0-9]{2}$"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "error_class": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "error_msg": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 300
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "http_status": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cancelled_by_client": {
+      "type": "boolean"
+    },
+    "finish_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "stop",
+            "length"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "content": {
+      "type": "string"
+    },
+    "content_complete": {
+      "type": "boolean"
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "n_chunks": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "prompt_tokens_reported": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "prompt_tokens_cached_reported": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "completion_tokens_reported": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "prompt_tokens_computed": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "completion_tokens_computed": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "token_source": {
+      "anyOf": [
+        {
+          "enum": [
+            "reported",
+            "computed",
+            "both",
+            "none"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tokenizer_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "req_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resp_bytes": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "attempt_id",
+    "attempt_index",
+    "cancelled_by_client",
+    "completion_tokens_computed",
+    "completion_tokens_reported",
+    "connect_timeout_s",
+    "content",
+    "content_complete",
+    "content_sha256",
+    "endpoint",
+    "error_class",
+    "error_kind",
+    "error_msg",
+    "fault_key",
+    "finish_reason",
+    "http_status",
+    "max_tokens",
+    "model",
+    "n_chunks",
+    "policy",
+    "prompt_sha256",
+    "prompt_tokens_cached_reported",
+    "prompt_tokens_computed",
+    "prompt_tokens_reported",
+    "read_timeout_s",
+    "req_bytes",
+    "resp_bytes",
+    "retry_reason",
+    "role",
+    "run_id",
+    "schema_version",
+    "semantic_retry_of",
+    "status",
+    "step_deadline_s",
+    "step_id",
+    "stream_idle_s",
+    "t_end",
+    "t_first_token",
+    "t_headers",
+    "t_last_token",
+    "t_start",
+    "task_id",
+    "temperature",
+    "token_source",
+    "tokenizer_id",
+    "total_s",
+    "tpot_basis",
+    "tpot_s",
+    "ttft_deadline_s",
+    "ttft_s",
+    "workflow_id"
+  ],
+  "additionalProperties": false
+}
