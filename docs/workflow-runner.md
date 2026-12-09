@@ -71,6 +71,6 @@ be evaluated separately on pilot inputs. This draft ran no model probes or
 reserved-subset evaluations.
 
 The merged mock preserves multiline answers and uses independent workflow
-clocks. Use a zero start time for deterministic tests with sub-microsecond
-budget separations. The merged mock compares some deadlines on the epoch time
-axis, where rounding can change ordering or skip fallback.
+clocks. It compares deadlines as offsets from the attempt start and adds the
+epoch only when writing records, so outcomes do not depend on the start time,
+even for sub-microsecond budget separations.

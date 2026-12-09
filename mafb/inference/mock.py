@@ -30,6 +30,11 @@ fires only if the event is still missing after it), and limits that expire at th
 instant are ranked step_deadline > ttft_deadline > stream_idle > read_timeout >
 connect_timeout.
 
+All timing is computed as offsets in seconds from the start of the step and the attempt;
+the epoch start time is added only when a timestamp is written to the record. At epoch
+scale (~1.7e9 s) a float cannot separate instants ~0.2 µs apart, which would let
+rounding reorder an event and a limit.
+
 Fault kinds (one per attempt; the first matching pattern wins, in dict order):
     before any response:  connect_timeout, conn_refused, conn_reset, http_<4xx|5xx>
     before the first token: ttft_deadline (slow first token), read_timeout (none arrives)
@@ -182,22 +187,23 @@ class MockInferenceClient:
             raise TypeError(f"unknown policy: {policy!r}")
 
         clock = self.now(ctx.workflow_id)    # continue the workflow's simulated clock
-        step_start = clock
+        elapsed = 0.0                        # seconds since the step started
         attempts: List[AttemptRecord] = []
         result = None
         for index, (endpoint, retry_reason, ttft_deadline) in enumerate(plan):
             remaining = None
             if limits.step_deadline_s is not None:
-                remaining = limits.step_deadline_s - (clock - step_start)
+                remaining = limits.step_deadline_s - elapsed
                 if remaining <= 0:
                     result = StepResult("failed", None, None, "deadline_exhausted", attempts)
                     break
-            rec = self._attempt(messages, ctx, endpoint, index, retry_reason, policy_name,
-                                limits, ttft_deadline, remaining, max_tokens, temperature,
-                                clock)
+            rec, duration = self._attempt(messages, ctx, endpoint, index, retry_reason,
+                                          policy_name, limits, ttft_deadline, remaining,
+                                          max_tokens, temperature, clock)
             attempts.append(rec)
             if self.log:
                 self.log.write(rec)
+            elapsed += duration
             clock = rec.t_end
             if rec.status == "ok":
                 result = StepResult("ok", rec.content, endpoint.name, None, attempts)
@@ -218,7 +224,10 @@ class MockInferenceClient:
     # ----------------------------------------------------------------- helpers
     def _attempt(self, messages, ctx, endpoint: Endpoint, index, retry_reason, policy_name,
                  limits: Limits, ttft_deadline, remaining, max_tokens, temperature,
-                 t0) -> AttemptRecord:
+                 t0):
+        """Simulate one attempt starting at epoch t0. Returns (record, duration in s).
+
+        Every time below is an offset in seconds from t0; _finish converts to epoch."""
         aid = ids.attempt_id(ctx.step_id, index)
         answer = _match(self.answers, aid) or self.default_answer
         fault = _match(self.faults, aid)
@@ -243,22 +252,22 @@ class MockInferenceClient:
                                        "stream": True}, ensure_ascii=False).encode()), tokenizer_id=self.tokenizer_id,
             prompt_tokens_computed=prompt_tokens)
 
-        hard = None if remaining is None else t0 + remaining   # step deadline, absolute
-        ttft_abs = None if ttft_deadline is None else t0 + ttft_deadline
+        hard = remaining                     # step deadline, as an offset (or None)
+        ttft_at = ttft_deadline              # first-token deadline, as an offset (or None)
         received: List[str] = []
+        times = {}                           # first / last content offsets
 
         def stop(hit):
             t_limit, kind = hit
             if received:
-                rec.t_first_token = t_first
-                rec.t_last_token = t_prev
+                times["first"], times["last"] = t_first, t_prev
             if kind in _CLIENT_LIMITS:
                 rec.cancelled_by_client = True
-                return self._finish(rec, t_limit, "aborted", kind, received)
+                return self._finish(rec, t_limit, "aborted", kind, received, times)
             if kind == "connect_timeout":
-                return self._finish(rec, t_limit, "transport_error", kind, [],
+                return self._finish(rec, t_limit, "transport_error", kind, [], times,
                                     prompt_reached=False)
-            return self._finish(rec, t_limit, "aborted", kind, received)   # read_timeout
+            return self._finish(rec, t_limit, "aborted", kind, received, times)  # read_timeout
 
         t_first = t_prev = None
 
@@ -266,35 +275,36 @@ class MockInferenceClient:
         if fault == "connect_timeout":
             t_conn = _INF
         else:
-            t_conn = t0 + 0.002              # connected, or refused/reset at this moment
-        hit = _expired(t_conn, [(hard, "step_deadline"), (ttft_abs, "ttft_deadline"),
-                                (t0 + limits.connect_timeout_s, "connect_timeout")])
+            t_conn = 0.002                   # connected, or refused/reset at this moment
+        hit = _expired(t_conn, [(hard, "step_deadline"), (ttft_at, "ttft_deadline"),
+                                (limits.connect_timeout_s, "connect_timeout")])
         if hit:
             return stop(hit)
         if fault in ("conn_refused", "conn_reset"):
-            return self._finish(rec, t_conn, "transport_error", fault, [], prompt_reached=False)
+            return self._finish(rec, t_conn, "transport_error", fault, [], times,
+                                prompt_reached=False)
 
         # --- 2. response headers (and an HTTP error body right after them)
-        waiting = [(hard, "step_deadline"), (ttft_abs, "ttft_deadline"),
+        waiting = [(hard, "step_deadline"), (ttft_at, "ttft_deadline"),
                    (t_conn + limits.read_timeout_s, "read_timeout")]
-        t_hdr = t0 + 0.004
+        t_hdr = 0.004
         hit = _expired(t_hdr, waiting)
         if hit:
             return stop(hit)
-        rec.t_headers = t_hdr
+        rec.t_headers = t0 + t_hdr
         waiting[2] = (t_hdr + limits.read_timeout_s, "read_timeout")
         if fault and fault.startswith("http_"):
-            t_err = t0 + 0.005
+            t_err = 0.005
             hit = _expired(t_err, waiting)
             if hit:
                 return stop(hit)
             rec.http_status = int(fault.split("_", 1)[1])
-            return self._finish(rec, t_err, "http_error", fault, [])
+            return self._finish(rec, t_err, "http_error", fault, [], times)
 
         # --- 3. first content event
         if fault == "ttft_deadline":
             ttft = max(ttft, (ttft_deadline or 2.0) + 1.0)
-        t_next = _INF if fault == "read_timeout" else max(t0 + ttft, t_hdr)
+        t_next = _INF if fault == "read_timeout" else max(ttft, t_hdr)
         hit = _expired(t_next, waiting)
         if hit:
             return stop(hit)
@@ -323,20 +333,25 @@ class MockInferenceClient:
                 received.append(out[i])
                 t_prev = t_next
 
-        rec.t_first_token, rec.t_last_token = t_first, t_prev
+        times["first"], times["last"] = t_first, t_prev
         if fault in ("stream_cut", "stream_incomplete"):
-            return self._finish(rec, t_next, "transport_error", fault, received)
+            return self._finish(rec, t_next, "transport_error", fault, received, times)
         if fault == "bad_json":
-            return self._finish(rec, t_next, "protocol_error", fault, received)
+            return self._finish(rec, t_next, "protocol_error", fault, received, times)
         rec.finish_reason = "length" if len(all_chunks) > max_tokens else "stop"
         rec.prompt_tokens_reported = prompt_tokens
         rec.completion_tokens_reported = len(received)
-        return self._finish(rec, t_next, "ok", None, received)
+        return self._finish(rec, t_next, "ok", None, received, times)
 
     def _finish(self, rec: AttemptRecord, t_end: float, status: str, error_kind,
-                received: List[str], prompt_reached: bool = True) -> AttemptRecord:
-        rec.t_end = t_end
-        rec.total_s = t_end - rec.t_start
+                received: List[str], times, prompt_reached: bool = True):
+        """t_end and times are offsets from rec.t_start; returns (record, duration)."""
+        t0 = rec.t_start
+        rec.t_end = t0 + t_end
+        rec.total_s = t_end
+        if times.get("first") is not None:
+            rec.t_first_token = t0 + times["first"]
+            rec.t_last_token = t0 + times["last"]
         rec.status = status
         rec.error_kind = error_kind
         if error_kind:
@@ -351,10 +366,10 @@ class MockInferenceClient:
         # prompt_reached=False (refused at connect): the prompt estimate is kept, but the
         # server never saw it; attempt_faults.jsonl records that as reached_server=false.
         if rec.t_first_token is not None:
-            rec.ttft_s = rec.t_first_token - rec.t_start
+            rec.ttft_s = times["first"]
             n = rec.completion_tokens_reported or rec.n_chunks
             if n and n >= 2:
-                rec.tpot_s = (rec.t_last_token - rec.t_first_token) / (n - 1)
+                rec.tpot_s = (times["last"] - times["first"]) / (n - 1)
                 rec.tpot_basis = ("reported_tokens" if rec.completion_tokens_reported
                                   else "chunks")
         reported = rec.completion_tokens_reported is not None
@@ -363,4 +378,4 @@ class MockInferenceClient:
                             "reported" if reported else
                             "computed" if computed else "none")
         rec.resp_bytes = len(rec.content.encode())
-        return rec
+        return rec, t_end
