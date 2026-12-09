@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.parse import urlsplit
 
 from fake_openai_server import FakeOpenAIServer, closed_port
 from test_inference_types import check_invariants
@@ -265,15 +266,26 @@ class TestLimits(ClientTestCase):
 
     def test_http_error_status_before_the_limit_stands(self):
         # The 500 arrives in time but its body is slow: the attempt failed with HTTP 500,
-        # and the abort only cuts the body read short.
+        # and the first-token deadline only cuts the body read short.
         res = self.run_step({"*/a0": {"status": 500, "delay_error_body": 1.0}},
                             policy=EdgeFirst(self.edge, self.cloud),
-                            limits=Limits(ttft_deadline_s=0.3))
+                            limits=Limits(ttft_deadline_s=0.1))
         a0 = res.attempts[0]
         self.assertEqual((a0.status, a0.error_kind, a0.http_status, a0.cancelled_by_client),
                          ("http_error", "http_500", 500, False))
-        self.assert_ended_at(a0, 0.3)
+        self.assertAlmostEqual(a0.total_s, 0.1, places=6)
         self.assertEqual(res.served_by, "cloud")
+
+    def test_slow_error_body_does_not_block_the_fallback(self):
+        # The status line already says the edge failed. Waiting for its slow body must
+        # not use up the step budget: the body read stops and the cloud gets its turn.
+        res = self.run_step({"*/a0": {"status": 500, "delay_error_body": 2.0}},
+                            policy=EdgeFirst(self.edge, self.cloud),
+                            limits=Limits(ttft_deadline_s=5, step_deadline_s=1.0))
+        a0, a1 = res.attempts
+        self.assertEqual((a0.error_kind, a0.http_status), ("http_500", 500))
+        self.assertLess(a0.total_s, client_module._ERROR_BODY_WAIT + SLACK)
+        self.assertEqual((res.status, res.served_by), ("ok", "cloud"))
 
     def test_http_error_status_after_the_limit_is_an_abort(self):
         res = self.run_step({"*/a0": {"status": 500, "delay_headers": 1.0}},
@@ -397,6 +409,204 @@ class TestLimits(ClientTestCase):
         self.assertEqual((a0.error_kind, a1.error_kind), ("ttft_deadline", "step_deadline"))
         self.assertEqual(res.failure_reason, "deadline_exhausted")
         self.assertLess(a1.t_end - a0.t_start, 0.5 + SLACK)
+
+
+def late_watchdog(delay=0.3):
+    """Patch the watchdog thread to start late, as under heavy scheduling delay."""
+    real_run = client_module._Watchdog._run
+
+    def run(dog):
+        time.sleep(delay)
+        real_run(dog)
+
+    return mock.patch.object(client_module._Watchdog, "_run", run)
+
+
+class TestReviewFindings(ClientTestCase):
+    """Regression tests for the cases found in review (PR #6)."""
+
+    # 1. Statuses the record format cannot store as http_error
+    def test_non_200_success_and_redirect_statuses_are_protocol_errors(self):
+        for status in (201, 204, 302):
+            with self.subTest(status=status):
+                a = self.run_step({"*": {"status": status}}).attempts[0]
+                self.assertEqual((a.status, a.error_kind, a.error_class, a.http_status),
+                                 ("protocol_error", "bad_json", "UnexpectedStatus", status))
+                self.assertIn(str(status), a.error_msg)
+
+    def test_unexpected_status_on_edge_falls_back_to_cloud(self):
+        res = self.run_step({"*/a0": {"status": 302}}, policy=EdgeFirst(self.edge, self.cloud))
+        self.assertEqual([a.status for a in res.attempts], ["protocol_error", "ok"])
+
+    def test_status_outside_the_record_range_is_not_stored(self):
+        a = self.run_step({"*": {"status": 600}}).attempts[0]
+        self.assertEqual((a.status, a.http_status), ("protocol_error", None))
+        self.assertIn("600", a.error_msg)
+
+    # 2. Limits are decided from the timeline, not from when the watchdog thread runs
+    def test_late_watchdog_cannot_turn_a_late_stream_into_a_success(self):
+        with late_watchdog():
+            res = self.run_step({"*": {"chunks": ["a", "b", "c"], "gap": 0.05}},
+                                limits=Limits(step_deadline_s=0.08))
+        a = res.attempts[0]
+        self.assertEqual((a.status, a.error_kind, a.cancelled_by_client),
+                         ("aborted", "step_deadline", True))
+        self.assertAlmostEqual(a.total_s, 0.08, places=6)
+        self.assertEqual(a.n_chunks, 2)            # "c" arrived at ~0.1 s, after the limit
+        self.assertEqual(res.failure_reason, "deadline_exhausted")
+
+    def test_late_watchdog_first_token_deadline_still_falls_back(self):
+        with late_watchdog():
+            res = self.run_step({"*/a0": {"delay_first": 0.15}},
+                                policy=EdgeFirst(self.edge, self.cloud),
+                                limits=Limits(ttft_deadline_s=0.1))
+        a0, a1 = res.attempts
+        self.assertEqual((a0.error_kind, a0.n_chunks), ("ttft_deadline", 0))
+        self.assertAlmostEqual(a0.total_s, 0.1, places=6)
+        self.assertEqual((a1.status, res.served_by), ("ok", "cloud"))
+
+    def test_late_watchdog_stream_idle(self):
+        with late_watchdog():
+            res = self.run_step({"*": {"chunks": ["a", "b"], "gap": 0.2}},
+                                limits=Limits(stream_idle_s=0.1))
+        a = res.attempts[0]
+        self.assertEqual((a.error_kind, a.n_chunks), ("stream_idle", 1))
+        self.assertAlmostEqual(a.t_end - a.t_first_token, 0.1, places=6)
+
+    def test_finish_exactly_at_the_limit_is_delivered(self):
+        # Tie rule: an event at the limit's time is delivered, as in the mock.
+        st = client_module._AttemptState()
+        st.outcome, st.t_end = ("ok", None, None, None), 10.0
+        client_module.OpenAIStreamClient._apply_limits(st, None, None, 10.0, None, None, 10.0)
+        self.assertEqual(st.outcome[0], "ok")
+
+    # 3. Slow error body: see TestLimits.test_slow_error_body_does_not_block_the_fallback
+
+    # 4. Token usage
+    def test_later_partial_usage_does_not_erase_earlier_counts(self):
+        a = self.run_step({"*": {"usage": [
+            {"prompt_tokens": 12, "completion_tokens": 2,
+             "prompt_tokens_details": {"cached_tokens": 4}},
+            {"completion_tokens": 2, "prompt_tokens": None, "prompt_tokens_details": {}},
+        ]}}).attempts[0]
+        self.assertEqual((a.prompt_tokens_reported, a.completion_tokens_reported,
+                          a.prompt_tokens_cached_reported), (12, 2, 4))
+
+    def test_later_usage_updates_a_count(self):
+        a = self.run_step({"*": {"usage": [{"prompt_tokens": 12, "completion_tokens": 1},
+                                           {"completion_tokens": 2}]}}).attempts[0]
+        self.assertEqual((a.prompt_tokens_reported, a.completion_tokens_reported), (12, 2))
+
+    def test_impossible_or_malformed_counts_are_dropped(self):
+        a = self.run_step({"*": {"usage": {
+            "prompt_tokens": 3, "completion_tokens": 10 ** 400,
+            "prompt_tokens_details": {"cached_tokens": 9}}}}).attempts[0]
+        self.assertEqual((a.prompt_tokens_reported, a.completion_tokens_reported,
+                          a.prompt_tokens_cached_reported, a.token_source), (3, None, None, "reported"))
+        for bad in (-1, 2.0, "2", True):
+            with self.subTest(value=bad):
+                a = self.run_step({"*": {"usage": {"completion_tokens": bad}}}).attempts[0]
+                self.assertIsNone(a.completion_tokens_reported)
+
+    # Non-blocking notes from the same review
+    def test_lone_surrogate_in_content_does_not_crash_the_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "attempts.jsonl")
+            c = OpenAIStreamClient(log_path=log)
+            res = self.run_step({"*": {"chunks": ["ok \ud83d", "!"]}}, client=c)
+            c.close()
+            self.assertEqual(res.content, "ok \ufffd!")
+            with open(log, encoding="utf-8") as f:
+                self.assertEqual(validate_record("attempt", parse_json(f.read())), [])
+
+    def test_surrogate_pair_split_across_chunks_is_joined(self):
+        res = self.run_step({"*": {"chunks": ["hi \ud83d", "\ude00"]}})
+        self.assertEqual(res.content, "hi \U0001F600")
+
+    def test_multiline_sse_events(self):
+        res = self.run_step({"*": {"multiline": True, "chunks": ["a", "b"]}})
+        self.assertEqual((res.status, res.content), ("ok", "ab"))
+        self.assertEqual(res.attempts[0].completion_tokens_reported, 2)
+
+    def test_events_without_blank_lines(self):
+        res = self.run_step({"*": {"no_blank_lines": True, "chunks": ["a", "b"]}})
+        self.assertEqual((res.status, res.content), ("ok", "ab"))
+
+    def test_connection_is_closed_when_the_attempt_ends(self):
+        # The fault proxy logs one connection per attempt, so the socket must really be
+        # closed when complete() returns, not whenever Python cleans it up.
+        opened = []
+        real_connect = client_module._bounded_create_connection
+
+        def track(*args, **kw):
+            sock = real_connect(*args, **kw)
+            opened.append(sock)
+            return sock
+
+        with mock.patch.object(client_module, "_bounded_create_connection", track):
+            for script in ({}, {"status": 500}, {"bad_json_after": 0}):
+                with self.subTest(script=script):
+                    self.run_step({"*": script})
+                    self.assertEqual(opened[-1].fileno(), -1)     # -1: closed
+
+    # Name lookup and connect share one bound
+    def fake_dns(self, table):
+        """Patch name lookup: host -> list of (ip, port) or a delay in seconds."""
+        real = socket.getaddrinfo
+        port = urlsplit(self.server.url).port
+
+        def getaddrinfo(host, p, *args, **kw):
+            entry = table.get(host)
+            if entry is None:
+                return real(host, p, *args, **kw)
+            if isinstance(entry, Exception):
+                raise entry
+            if isinstance(entry, (int, float)):
+                time.sleep(entry)
+                entry = [("127.0.0.1", port)]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr) for addr in entry]
+
+        return mock.patch("socket.getaddrinfo", getaddrinfo)
+
+    def url_for(self, host):
+        return self.server.url.replace("127.0.0.1", host)
+
+    def test_slow_name_lookup_is_bounded_by_the_first_token_deadline(self):
+        with self.fake_dns({"slow-dns.test": 1.0}):
+            t = time.perf_counter()
+            res = self.run_step({}, policy=EdgeFirst(ep("edge_cpu", self.url_for("slow-dns.test")),
+                                                     self.cloud),
+                                limits=Limits(ttft_deadline_s=0.2))
+            elapsed = time.perf_counter() - t
+        self.assertLess(elapsed, 0.2 + SLACK)          # really stopped waiting, not just recorded
+        a0, a1 = res.attempts
+        self.assertEqual(a0.error_kind, "ttft_deadline")
+        self.assertAlmostEqual(a0.total_s, 0.2, places=6)
+        self.assertEqual((a1.status, res.served_by), ("ok", "cloud"))
+
+    def test_slow_name_lookup_is_a_connect_timeout(self):
+        with self.fake_dns({"slow-dns.test": 1.0}):
+            t = time.perf_counter()
+            res = self.run_step({}, policy=Single(ep("cloud", self.url_for("slow-dns.test"))),
+                                limits=Limits(connect_timeout_s=0.2))
+            elapsed = time.perf_counter() - t
+        self.assertEqual(res.attempts[0].error_kind, "connect_timeout")
+        self.assertLess(elapsed, 0.2 + SLACK)
+
+    def test_next_address_is_tried_after_a_refusal(self):
+        port = urlsplit(self.server.url).port
+        with self.fake_dns({"two-addr.test": [("127.0.0.1", closed_port()), ("127.0.0.1", port)]}):
+            res = self.run_step({}, policy=Single(ep("cloud", self.url_for("two-addr.test"))))
+        self.assertEqual(res.status, "ok")
+
+    def test_failed_name_lookup_is_a_connection_failure(self):
+        with self.fake_dns({"missing.test": socket.gaierror(-2, "Name or service not known")}):
+            res = self.run_step({}, policy=Single(ep("cloud", self.url_for("missing.test"))))
+        self.assertEqual(res.attempts[0].error_kind, "conn_refused")
+
+    def test_malformed_event_is_still_a_protocol_error(self):
+        res = self.run_step({"*": {"bad_json_after": 1}})
+        self.assertEqual(res.attempts[0].error_kind, "bad_json")
 
 
 class TestLogAndConcurrency(ClientTestCase):

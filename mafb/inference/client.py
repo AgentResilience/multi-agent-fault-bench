@@ -9,10 +9,11 @@ Design notes
   including while waiting for the response headers, and system proxy variables
   (HTTP_PROXY in WSL) must never reroute measurement traffic. Every attempt opens its own
   socket and sends "Connection: close", so one proxy connection is one attempt.
-- One watchdog thread per attempt enforces the first-token deadline, stream idle and the
-  step deadline. It records which limit fired before it shuts the socket down, so an abort
-  is never mistaken for a network error (section 4.2). The connect phase is bounded the
-  same way through the socket timeout.
+- Limits (first-token deadline, stream idle, step deadline; section 4.2) are decided from
+  the recorded event times, so the result does not depend on thread scheduling. One
+  watchdog thread per attempt shuts the socket down when a limit expires, so a blocked
+  read is interrupted; the error that shutdown causes is never mistaken for a network
+  error. The connect phase, including the name lookup, is bounded by the same limits.
 - Timestamps: time.time() is read once at t_start; every later time is t_start plus a
   time.perf_counter() difference (section 4.1).
 - Tie rule, the same as the mock: when two limits expire at the same moment, the ranking
@@ -27,11 +28,13 @@ from __future__ import annotations
 
 import errno
 import http.client
+import ipaddress
 import json
 import math
 import socket
 import threading
 import time
+from functools import partial
 from typing import List, Optional, Protocol
 from urllib.parse import urlsplit
 
@@ -46,6 +49,8 @@ _PRIORITY = {"step_deadline": 0, "ttft_deadline": 1, "stream_idle": 2, "read_tim
 _ERROR_BODY_LIMIT = 4096          # bytes of an HTTP error body kept for error_msg
 _MAX_LINE = 1 << 20               # one SSE line above 1 MiB is treated as a protocol error
 _FINISH_REASONS = ("stop", "length")   # what the record format accepts for a successful attempt
+_ERROR_BODY_WAIT = 0.25          # seconds spent reading an error body once the status is known
+_MAX_TOKEN_COUNT = 10 ** 12      # larger "token counts" are treated as malformed
 
 
 class TokenCounter(Protocol):
@@ -79,7 +84,8 @@ class _Watchdog:
         self._finished = False
         self._sock = None
         self.fired: Optional[str] = None
-        self.fired_at: Optional[float] = None
+        self.fired_at: Optional[float] = None        # when the thread actually fired
+        self.fired_limit_at: Optional[float] = None  # the limit time it fired for
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -136,7 +142,7 @@ class _Watchdog:
             with self._lock:
                 if self._finished:
                     return
-                self.fired, self.fired_at = kind, self._clock()
+                self.fired, self.fired_at, self.fired_limit_at = kind, self._clock(), at
                 sock = self._sock
             if sock is not None:
                 self._shutdown(sock)
@@ -189,16 +195,16 @@ class OpenAIStreamClient:
         else:
             raise TypeError(f"unknown policy: {policy!r}")
 
-        step_start = time.perf_counter()
-        step_deadline_at = (None if limits.step_deadline_s is None
-                            else step_start + limits.step_deadline_s)
+        # The step budget starts with the first attempt, so an attempt aborted by the step
+        # deadline ends exactly step_deadline_s after the first attempt's t_start.
+        step_deadline_at = None
         attempts: List[AttemptRecord] = []
         for index, (endpoint, retry_reason, ttft_deadline) in enumerate(plan):
             if step_deadline_at is not None and time.perf_counter() >= step_deadline_at:
                 return StepResult("failed", None, None, "deadline_exhausted", attempts)
-            rec = self._attempt(messages, ctx, endpoint, index, retry_reason, policy_name,
-                                limits, ttft_deadline, step_deadline_at, max_tokens,
-                                temperature)
+            rec, step_deadline_at = self._attempt(
+                messages, ctx, endpoint, index, retry_reason, policy_name, limits,
+                ttft_deadline, step_deadline_at, max_tokens, temperature)
             attempts.append(rec)
             if self.log:
                 self.log.write(rec)
@@ -211,7 +217,8 @@ class OpenAIStreamClient:
     # ------------------------------------------------------------------ one attempt
     def _attempt(self, messages, ctx, endpoint: Endpoint, index, retry_reason, policy_name,
                  limits: Limits, ttft_deadline, step_deadline_at, max_tokens,
-                 temperature) -> AttemptRecord:
+                 temperature):
+        """Run one attempt. Returns the record and the step deadline (perf time or None)."""
         aid = ids.attempt_id(ctx.step_id, index)
         fkey = ids.fault_key(aid, ctx.run_id)
         body = json.dumps({"model": endpoint.model, "messages": messages,
@@ -240,14 +247,17 @@ class OpenAIStreamClient:
         def epoch(p):
             return wall0 + (p - perf0)
 
+        if step_deadline_at is None and limits.step_deadline_s is not None:
+            step_deadline_at = perf0 + limits.step_deadline_s
         ttft_at = None if ttft_deadline is None else perf0 + ttft_deadline
         dog = _Watchdog(time.perf_counter, step_deadline_at, ttft_at, limits.stream_idle_s)
         dog.start()
-        conn = None
+        conn = resp = None
         try:
             conn = self._connect(endpoint, limits, perf0, step_deadline_at, ttft_at, st)
-            dog.attach(conn.sock)
-            conn.sock.settimeout(limits.read_timeout_s)       # per-recv read timeout
+            sock = conn.sock          # http.client hands it to the response later on
+            dog.attach(sock)
+            sock.settimeout(limits.read_timeout_s)            # per-recv read timeout
             parts = urlsplit(endpoint.url)
             path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             conn.putrequest("POST", path, skip_accept_encoding=True)
@@ -262,12 +272,19 @@ class OpenAIStreamClient:
             st.t_headers = time.perf_counter()
             st.http_status = resp.status
             if resp.status != 200:
-                st.error_body = self._read_error_body(resp, st)
+                st.error_body = self._read_error_body(resp, sock, st,
+                                                      limits.read_timeout_s)
                 raise _HttpError(resp.status)
             self._read_stream(resp, st, dog)
         except _HttpError as e:
-            st.outcome = ("http_error", f"http_{e.status}", "HTTPError",
-                          f"HTTP {e.status}: {st.error_body}".rstrip(": "))
+            msg = f"HTTP {e.status}: {st.error_body}".rstrip(": ")
+            if 400 <= e.status <= 599:
+                st.outcome = ("http_error", f"http_{e.status}", "HTTPError", msg)
+            else:
+                # The record format keeps http_error for 4xx/5xx. Any other status that
+                # is not 200 (201, 204, 302, ...) means no stream: a protocol error.
+                st.outcome = ("protocol_error", "bad_json", "UnexpectedStatus",
+                              f"unexpected {msg}")
         except _Abort as e:
             st.outcome = ("aborted", e.kind, "WatchdogAbort", f"limit reached: {e.kind}")
         except _StreamEnd:
@@ -283,30 +300,57 @@ class OpenAIStreamClient:
                 # The socket was shut down by the watchdog; the abort below decides.
         finally:
             fired = dog.finish()
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            # With "Connection: close", http.client hands the socket to the response, and
+            # conn.close() leaves the response open. Close both, so the connection (and
+            # the fault proxy's view of it) ends when the attempt ends.
+            for part in (resp, conn):
+                if part is not None:
+                    try:
+                        part.close()
+                    except OSError:
+                        pass
             t_close = time.perf_counter()
-        # Earliest event wins, the same rule as the mock. An outcome observed by the time
-        # the limit fired stands (a finished stream, a bad chunk, a server close); one seen
-        # later, such as the error caused by the watchdog's own shutdown or a [DONE] read
-        # after the limit, becomes the abort. An HTTP error status counts from its headers,
-        # since only its body read can be cut short by the abort.
-        if fired is not None:
-            outcome = st.outcome[0] if st.outcome is not None else None
-            settled_in_time = (outcome is not None and st.t_end is not None
-                               and st.t_end <= dog.fired_at)
-            http_error_in_time = (outcome == "http_error" and st.t_headers is not None
-                                  and st.t_headers <= dog.fired_at)
-            if http_error_in_time:
-                st.t_end = (dog.fired_at if st.t_end is None
-                            else min(st.t_end, dog.fired_at))
-            elif not settled_in_time:
-                st.outcome = ("aborted", fired, "WatchdogAbort", f"limit reached: {fired}")
-                st.t_end = dog.fired_at
-        return self._finish(rec, st, epoch, t_close)
+        self._apply_limits(st, dog, fired, step_deadline_at, ttft_at,
+                           limits.stream_idle_s, t_close)
+        return self._finish(rec, st, epoch, t_close), step_deadline_at
+
+    @staticmethod
+    def _apply_limits(st, dog, fired, step_deadline_at, ttft_at, idle_s, t_close):
+        """Earliest event wins, the same rule as the mock, decided from the timeline.
+
+        The watchdog thread only interrupts blocking reads; it can run late under load.
+        Whether a limit ended the attempt is decided here from the recorded event times,
+        so a stream that finished after a limit is an abort even if the thread had not
+        fired yet. An outcome observed by a limit's time stands (an event exactly at the
+        limit is delivered). A non-200 status counts from its headers, since only the
+        error body read can be cut short. An abort ends at the limit's time.
+        """
+        status_failure = st.http_status is not None and st.http_status != 200
+        observed = (st.t_headers if status_failure
+                    else st.t_end if st.t_end is not None else t_close)
+        candidates = []
+        if step_deadline_at is not None:
+            candidates.append((step_deadline_at, "step_deadline"))
+        if ttft_at is not None and (st.t_first is None or st.t_first > ttft_at):
+            candidates.append((ttft_at, "ttft_deadline"))
+        if idle_s is not None and st.t_first is not None:
+            times = st.content_times() + [observed]
+            for prev, nxt in zip(times, times[1:]):
+                if nxt - prev > idle_s:
+                    candidates.append((prev + idle_s, "stream_idle"))
+                    break
+        if fired is not None:                  # the thread did cut the connection
+            candidates.append((dog.fired_limit_at, fired))
+        expired = [c for c in candidates if c[0] < observed]
+        if expired:
+            at, kind = min(expired, key=lambda c: (c[0], _PRIORITY[c[1]]))
+            st.outcome = ("aborted", kind, "WatchdogAbort", f"limit reached: {kind}")
+            st.t_end = at
+            return
+        if status_failure and st.t_end is not None:
+            cut = [c[0] for c in candidates if c[0] < st.t_end]
+            if cut:                            # a limit cut the error body read short
+                st.t_end = min(cut)
 
     # ---------------------------------------------------------------- connect phase
     def _connect(self, endpoint, limits, perf0, step_deadline_at, ttft_at, st):
@@ -329,6 +373,9 @@ class OpenAIStreamClient:
         cls = (http.client.HTTPSConnection if parts.scheme == "https"
                else http.client.HTTPConnection)
         conn = cls(parts.hostname, parts.port, timeout=wait)
+        # Name lookup and every address tried share the one bound above; TLS (https)
+        # is still set up by http.client on top of the socket this returns.
+        conn._create_connection = partial(_bounded_create_connection, at)
         try:
             conn.connect()
         except (socket.timeout, TimeoutError) as e:
@@ -340,24 +387,58 @@ class OpenAIStreamClient:
 
     # ---------------------------------------------------------------- stream phase
     def _read_stream(self, resp, st, dog):
+        """Parse the SSE body.
+
+        An event's data may span several data: lines (joined with newlines, as the SSE
+        format defines). Each event is handled as soon as its data forms a complete JSON
+        object, so servers that leave out the blank line between events are not delayed;
+        data that is still incomplete at a blank line or at the end is a protocol error.
+        """
         done = False
+        pending = []                                        # data lines of the current event
+
+        def bad(e):
+            st.outcome = ("protocol_error", "bad_json", type(e).__name__, str(e))
+            st.t_end = time.perf_counter()
+            raise _StreamEnd()
+
+        def handle(final):
+            """Handle the pending event; returns False while it may still continue."""
+            data = b"\n".join(pending)
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as e:
+                bad(e)
+            try:
+                chunk = json.loads(text)
+            except ValueError as e:
+                if not final:
+                    return False                            # a multi-line event, so far
+                bad(e)
+            if not isinstance(chunk, dict):
+                bad(ValueError("chunk is not a JSON object"))
+            pending.clear()
+            self._apply_chunk(chunk, st, dog)
+            return True
+
         for line in self._lines(resp, st):
             text = line.strip()
-            if not text or text.startswith(b":") or not text.startswith(b"data:"):
-                continue                                    # blank line, comment, event:
+            if not text:                                    # blank line ends an event
+                if pending:
+                    handle(final=True)
+                continue
+            if text.startswith(b":") or not text.startswith(b"data:"):
+                continue                                    # comment, event:, id:, retry:
             data = text[5:].strip()
-            if data == b"[DONE]":
+            if data == b"[DONE]" and not pending:
                 done = True
                 break
-            try:
-                chunk = json.loads(data.decode("utf-8"))
-                if not isinstance(chunk, dict):
-                    raise ValueError("chunk is not a JSON object")
-            except (ValueError, UnicodeDecodeError) as e:
-                st.outcome = ("protocol_error", "bad_json", type(e).__name__, str(e))
-                st.t_end = time.perf_counter()
-                raise _StreamEnd()
-            self._apply_chunk(chunk, st, dog)
+            pending.append(data)
+            if sum(len(d) for d in pending) > _MAX_LINE:
+                bad(ValueError("SSE event longer than 1 MiB"))
+            handle(final=False)
+        if pending:
+            handle(final=True)
         st.t_end = time.perf_counter()
         if done:
             problem = self._unusable_success(st)
@@ -419,7 +500,17 @@ class OpenAIStreamClient:
             st.server_error = str(err.get("message", err) if isinstance(err, dict) else err)
         usage = chunk.get("usage")
         if isinstance(usage, dict):
-            st.usage, st.t_usage = usage, time.perf_counter()
+            # Merge field by field: a later report that leaves a count out (or sends a
+            # malformed one) must not erase a count seen earlier.
+            now = time.perf_counter()
+            details = usage.get("prompt_tokens_details")
+            for name, value in (("prompt", usage.get("prompt_tokens")),
+                                ("completion", usage.get("completion_tokens")),
+                                ("cached", details.get("cached_tokens")
+                                 if isinstance(details, dict) else None)):
+                count = _int_or_none(value)
+                if count is not None:
+                    st.usage[name] = (count, now)
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             return
@@ -437,11 +528,26 @@ class OpenAIStreamClient:
             st.finish_reason = choice["finish_reason"]
 
     @staticmethod
-    def _read_error_body(resp, st):
+    def _read_error_body(resp, sock, st, read_timeout_s):
+        """Read at most _ERROR_BODY_LIMIT bytes for at most _ERROR_BODY_WAIT seconds.
+
+        The failure is already known from the status line; the body is only for the
+        message. A slow body must not eat the step budget and block the fallback.
+        """
+        stop = time.perf_counter() + _ERROR_BODY_WAIT
+        raw = b""
         try:
-            raw = resp.read(_ERROR_BODY_LIMIT)
-        except (OSError, http.client.HTTPException):
-            return ""
+            while len(raw) < _ERROR_BODY_LIMIT:
+                left = stop - time.perf_counter()
+                if left <= 0:
+                    break
+                sock.settimeout(min(left, read_timeout_s))
+                data = resp.read1(_ERROR_BODY_LIMIT - len(raw))
+                if not data:
+                    break
+                raw += data
+        except (OSError, http.client.HTTPException, ValueError):
+            pass                               # keep whatever arrived
         st.resp_bytes += len(raw)
         st.t_end = time.perf_counter()
         return raw.decode("utf-8", "replace").strip()
@@ -481,14 +587,15 @@ class OpenAIStreamClient:
         rec.total_s = rec.t_end - rec.t_start
         if st.t_headers is not None and st.t_headers <= t_end:
             rec.t_headers = epoch(st.t_headers)
-            rec.http_status = st.http_status
+            if 100 <= st.http_status <= 599:    # the range the record format accepts
+                rec.http_status = st.http_status
         rec.status = status
         rec.error_kind = kind
         rec.error_class = err_class
-        rec.error_msg = None if err_msg is None else str(err_msg)[:300]
+        rec.error_msg = None if err_msg is None else _valid_text(str(err_msg))[:300]
         rec.cancelled_by_client = kind in _WATCHDOG_KINDS
         received = [c for c, t in zip(st.received, st.content_times()) if t <= t_end]
-        rec.content = "".join(received)
+        rec.content = _valid_text("".join(received))
         rec.content_sha256 = ids.sha256_text(rec.content)
         rec.n_chunks = len(received)
         rec.content_complete = status == "ok"
@@ -498,15 +605,19 @@ class OpenAIStreamClient:
             rec.ttft_s = rec.t_first_token - rec.t_start
         if status == "ok":
             rec.finish_reason = st.finish_reason
-        # Like content, usage only counts if it arrived by t_end. Otherwise an attempt
+        # Like content, a count only counts if it arrived by t_end. Otherwise an attempt
         # aborted just before the stream finished would mix full token counts with
         # trimmed content times and give a wrong TPOT.
-        usage = st.usage if st.t_usage is not None and st.t_usage <= t_end else {}
-        rec.prompt_tokens_reported = _int_or_none(usage.get("prompt_tokens"))
-        rec.completion_tokens_reported = _int_or_none(usage.get("completion_tokens"))
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict):
-            rec.prompt_tokens_cached_reported = _int_or_none(details.get("cached_tokens"))
+        def reported(name):
+            count, t = st.usage.get(name, (None, None))
+            return count if t is not None and t <= t_end else None
+
+        rec.prompt_tokens_reported = reported("prompt")
+        rec.completion_tokens_reported = reported("completion")
+        cached = reported("cached")
+        if cached is not None and (rec.prompt_tokens_reported is None
+                                   or cached <= rec.prompt_tokens_reported):
+            rec.prompt_tokens_cached_reported = cached   # else: impossible report, dropped
         if self.token_counter is not None:
             rec.completion_tokens_computed = self.token_counter.count_text(rec.content)
         if rec.t_first_token is not None:
@@ -540,8 +651,7 @@ class _AttemptState:
         self.received: List[str] = []
         self._times: List[float] = []
         self.finish_reason = None
-        self.usage = None
-        self.t_usage = None
+        self.usage = {}                 # "prompt" / "completion" / "cached" -> (count, perf time)
         self.resp_bytes = 0
         self.outcome = None
 
@@ -553,8 +663,77 @@ class _AttemptState:
         return self._times
 
 
+def _bounded_create_connection(deadline_at, address, timeout=None, source_address=None):
+    """socket.create_connection with one deadline (perf time) for the whole connect.
+
+    socket.create_connection gives the name lookup no time limit and gives every
+    address (e.g. ::1 then 127.0.0.1 for "localhost") the full timeout again.
+    Here the lookup runs in a helper thread so it can be abandoned at the deadline,
+    and the addresses share what is left. Raises socket.timeout at the deadline.
+    """
+    host, port = address
+    infos = _resolve(host, port, deadline_at)
+    last_error = None
+    for family, type_, proto, _, sockaddr in infos:
+        left = deadline_at - time.perf_counter()
+        if left <= 0:
+            raise socket.timeout("connect timed out")
+        sock = socket.socket(family, type_, proto)
+        try:
+            sock.settimeout(left)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            sock.close()
+            if isinstance(e, socket.timeout):
+                raise
+            last_error = e                     # e.g. refused on ::1, try 127.0.0.1
+    raise last_error or OSError(f"no addresses for {host!r}")
+
+
+def _resolve(host, port, deadline_at):
+    try:
+        ipaddress.ip_address(host)             # a literal address needs no lookup
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, 0,
+                                  socket.AI_NUMERICHOST)
+    except ValueError:
+        pass
+    result = {}
+
+    def lookup():
+        try:
+            result["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as e:             # noqa: BLE001 - handed to the caller
+            result["error"] = e
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline_at - time.perf_counter()))
+    if worker.is_alive():                      # left running; it holds no resources of ours
+        raise socket.timeout(f"name lookup for {host!r} timed out")
+    if "error" in result:
+        raise result["error"]
+    return result["infos"]
+
+
 def _int_or_none(v):
-    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    ok = isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= _MAX_TOKEN_COUNT
+    return v if ok else None
+
+
+def _valid_text(text: str) -> str:
+    """Make text encodable as UTF-8 so the record can be hashed and logged.
+
+    JSON escapes can carry UTF-16 surrogates; a pair split across chunks is joined
+    back into its character, a lone surrogate becomes U+FFFD.
+    """
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 class _HttpError(Exception):

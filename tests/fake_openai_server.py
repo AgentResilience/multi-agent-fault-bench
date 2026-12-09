@@ -19,7 +19,10 @@ patterns. Each script is a dict; every key is optional:
     reset_before_headers  read the request, then reset the connection
     end             "done" (default) or "close" (end the body cleanly without [DONE])
     finish_reason   "stop" (default) or "length"
-    usage           dict for the final usage chunk, or None to omit it
+    multiline       send each JSON event over several data: lines
+    no_blank_lines  leave out the blank line between events
+    usage           dict for the usage chunk, a list of dicts for several usage chunks,
+                    or None to omit it
 """
 
 from __future__ import annotations
@@ -123,8 +126,14 @@ class FakeOpenAIServer:
         h.wfile.flush()
 
         def send(obj_or_raw):
-            data = obj_or_raw if isinstance(obj_or_raw, bytes) else (
-                b"data: " + json.dumps(obj_or_raw).encode() + b"\n\n")
+            if isinstance(obj_or_raw, bytes):
+                data = obj_or_raw
+            else:
+                text = json.dumps(obj_or_raw, indent=1 if s.get("multiline") else None)
+                data = b"".join(b"data: " + line.encode() + b"\n"
+                                for line in text.split("\n"))
+                if not s.get("no_blank_lines"):
+                    data += b"\n"
             h.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             h.wfile.flush()
 
@@ -166,9 +175,10 @@ class FakeOpenAIServer:
         final["choices"][0]["finish_reason"] = s.get("finish_reason", "stop")
         send(final)
         usage = s.get("usage", DEFAULT_USAGE)
-        if usage is not None:
-            send({"id": "x", "object": "chat.completion.chunk", "choices": [],
-                  "usage": usage})
+        for report in (usage if isinstance(usage, list) else [usage]):
+            if report is not None:
+                send({"id": "x", "object": "chat.completion.chunk", "choices": [],
+                      "usage": report})
         if s.get("end", "done") == "done":
             send(b"data: [DONE]\n\n")
         h.wfile.write(b"0\r\n\r\n")                    # clean end of the chunked body
