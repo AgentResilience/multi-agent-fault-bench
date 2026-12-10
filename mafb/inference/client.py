@@ -49,7 +49,6 @@ _PRIORITY = {"step_deadline": 0, "ttft_deadline": 1, "stream_idle": 2, "read_tim
 _ERROR_BODY_LIMIT = 4096          # bytes of an HTTP error body kept for error_msg
 _MAX_LINE = 1 << 20               # one SSE line above 1 MiB is treated as a protocol error
 _FINISH_REASONS = ("stop", "length")   # what the record format accepts for a successful attempt
-_ERROR_BODY_WAIT = 0.25          # seconds spent reading an error body once the status is known
 _MAX_TOKEN_COUNT = 10 ** 12      # larger "token counts" are treated as malformed
 
 
@@ -104,12 +103,16 @@ class _Watchdog:
         self._wake.set()
 
     def finish(self) -> Optional[str]:
-        """Stop the watchdog. Returns the limit that fired first, if any."""
+        """Stop the watchdog. Returns the limit that fired first, if any.
+
+        Does not wait for the thread: once _finished is set under the lock it cannot
+        fire any more, and a thread that is scheduled late must not delay the attempt
+        (or the fallback after it). A shutdown it may still be doing hits an already
+        closed socket and fails harmlessly."""
         with self._lock:
             self._finished = True
             fired = self.fired
         self._wake.set()
-        self._thread.join(timeout=1.0)
         return fired
 
     def _deadlines(self):
@@ -243,6 +246,7 @@ class OpenAIStreamClient:
         st = _AttemptState()
         wall0, perf0 = time.time(), time.perf_counter()     # section 4.1: one wall read
         rec.t_start = wall0
+        st.t_start = perf0
 
         def epoch(p):
             return wall0 + (p - perf0)
@@ -272,8 +276,7 @@ class OpenAIStreamClient:
             st.t_headers = time.perf_counter()
             st.http_status = resp.status
             if resp.status != 200:
-                st.error_body = self._read_error_body(resp, sock, st,
-                                                      limits.read_timeout_s)
+                st.error_body = self._read_error_body(resp, sock, st)
                 raise _HttpError(resp.status)
             self._read_stream(resp, st, dog)
         except _HttpError as e:
@@ -322,8 +325,13 @@ class OpenAIStreamClient:
         Whether a limit ended the attempt is decided here from the recorded event times,
         so a stream that finished after a limit is an abort even if the thread had not
         fired yet. An outcome observed by a limit's time stands (an event exactly at the
-        limit is delivered). A non-200 status counts from its headers, since only the
-        error body read can be cut short. An abort ends at the limit's time.
+        limit is delivered). A non-200 status counts from its headers.
+
+        Two times are kept apart: the limit's time (the logical cutoff) decides which
+        events count, and the record's t_end is when the attempt actually ended, so
+        total_s includes the real cancellation overhead. The cutoff can be recovered
+        from the record's limit fields (t_start + ttft_deadline_s, t_last_token +
+        stream_idle_s, or the first attempt's t_start + step_deadline_s).
         """
         status_failure = st.http_status is not None and st.http_status != 200
         observed = (st.t_headers if status_failure
@@ -345,12 +353,8 @@ class OpenAIStreamClient:
         if expired:
             at, kind = min(expired, key=lambda c: (c[0], _PRIORITY[c[1]]))
             st.outcome = ("aborted", kind, "WatchdogAbort", f"limit reached: {kind}")
-            st.t_end = at
-            return
-        if status_failure and st.t_end is not None:
-            cut = [c[0] for c in candidates if c[0] < st.t_end]
-            if cut:                            # a limit cut the error body read short
-                st.t_end = min(cut)
+            st.cutoff = at                     # events after this do not count
+            st.t_end = t_close                 # when the attempt really ended
 
     # ---------------------------------------------------------------- connect phase
     def _connect(self, endpoint, limits, perf0, step_deadline_at, ttft_at, st):
@@ -528,20 +532,18 @@ class OpenAIStreamClient:
             st.finish_reason = choice["finish_reason"]
 
     @staticmethod
-    def _read_error_body(resp, sock, st, read_timeout_s):
-        """Read at most _ERROR_BODY_LIMIT bytes for at most _ERROR_BODY_WAIT seconds.
+    def _read_error_body(resp, sock, st):
+        """Keep the part of the error body that has already arrived; never wait for more.
 
-        The failure is already known from the status line; the body is only for the
-        message. A slow body must not eat the step budget and block the fallback.
+        The failure is already known from the status line, and the body is only for the
+        error message. Servers usually send a short error body together with the
+        headers, so it is normally already here; a stalled body must not use up the
+        step budget and hold back the fallback.
         """
-        stop = time.perf_counter() + _ERROR_BODY_WAIT
         raw = b""
         try:
+            sock.settimeout(0.0)                # non-blocking: only what has arrived
             while len(raw) < _ERROR_BODY_LIMIT:
-                left = stop - time.perf_counter()
-                if left <= 0:
-                    break
-                sock.settimeout(min(left, read_timeout_s))
                 data = resp.read1(_ERROR_BODY_LIMIT - len(raw))
                 if not data:
                     break
@@ -584,8 +586,9 @@ class OpenAIStreamClient:
         status, kind, err_class, err_msg = st.outcome
         t_end = st.t_end if st.t_end is not None else t_close
         rec.t_end = epoch(t_end)
-        rec.total_s = rec.t_end - rec.t_start
-        if st.t_headers is not None and st.t_headers <= t_end:
+        rec.total_s = t_end - st.t_start
+        cutoff = st.cutoff if st.cutoff is not None else t_end    # what counts as received
+        if st.t_headers is not None and st.t_headers <= cutoff:
             rec.t_headers = epoch(st.t_headers)
             if 100 <= st.http_status <= 599:    # the range the record format accepts
                 rec.http_status = st.http_status
@@ -594,23 +597,26 @@ class OpenAIStreamClient:
         rec.error_class = err_class
         rec.error_msg = None if err_msg is None else _valid_text(str(err_msg))[:300]
         rec.cancelled_by_client = kind in _WATCHDOG_KINDS
-        received = [c for c, t in zip(st.received, st.content_times()) if t <= t_end]
+        received = [c for c, t in zip(st.received, st.content_times()) if t <= cutoff]
         rec.content = _valid_text("".join(received))
         rec.content_sha256 = ids.sha256_text(rec.content)
         rec.n_chunks = len(received)
         rec.content_complete = status == "ok"
+        t_last = None
         if received:
+            t_last = st.content_times()[len(received) - 1]
             rec.t_first_token = epoch(st.t_first)
-            rec.t_last_token = epoch(st.content_times()[len(received) - 1])
-            rec.ttft_s = rec.t_first_token - rec.t_start
+            rec.t_last_token = epoch(t_last)
+            rec.ttft_s = st.t_first - st.t_start          # durations from perf times
+
         if status == "ok":
             rec.finish_reason = st.finish_reason
-        # Like content, a count only counts if it arrived by t_end. Otherwise an attempt
-        # aborted just before the stream finished would mix full token counts with
-        # trimmed content times and give a wrong TPOT.
+        # Like content, a count only counts if it arrived by the cutoff. Otherwise an
+        # attempt aborted just before the stream finished would mix full token counts
+        # with trimmed content times and give a wrong TPOT.
         def reported(name):
             count, t = st.usage.get(name, (None, None))
-            return count if t is not None and t <= t_end else None
+            return count if t is not None and t <= cutoff else None
 
         rec.prompt_tokens_reported = reported("prompt")
         rec.completion_tokens_reported = reported("completion")
@@ -623,7 +629,7 @@ class OpenAIStreamClient:
         if rec.t_first_token is not None:
             n = rec.completion_tokens_reported or rec.n_chunks
             if n >= 2:
-                rec.tpot_s = (rec.t_last_token - rec.t_first_token) / (n - 1)
+                rec.tpot_s = (t_last - st.t_first) / (n - 1)
                 rec.tpot_basis = ("reported_tokens" if rec.completion_tokens_reported
                                   else "chunks")
         reported = any(v is not None for v in (rec.prompt_tokens_reported,
@@ -652,6 +658,8 @@ class _AttemptState:
         self._times: List[float] = []
         self.finish_reason = None
         self.usage = {}                 # "prompt" / "completion" / "cached" -> (count, perf time)
+        self.cutoff = None              # perf time of the limit that ended the attempt
+        self.t_start = None             # perf time the attempt started
         self.resp_bytes = 0
         self.outcome = None
 

@@ -265,27 +265,36 @@ class TestLimits(ClientTestCase):
         self.assertEqual(a0.n_chunks, 0)
 
     def test_http_error_status_before_the_limit_stands(self):
-        # The 500 arrives in time but its body is slow: the attempt failed with HTTP 500,
-        # and the first-token deadline only cuts the body read short.
+        # The 500 arrives in time but its body is slow: the attempt failed with HTTP 500
+        # at once, without waiting for the body (or for the first-token deadline).
         res = self.run_step({"*/a0": {"status": 500, "delay_error_body": 1.0}},
                             policy=EdgeFirst(self.edge, self.cloud),
                             limits=Limits(ttft_deadline_s=0.1))
         a0 = res.attempts[0]
         self.assertEqual((a0.status, a0.error_kind, a0.http_status, a0.cancelled_by_client),
                          ("http_error", "http_500", 500, False))
-        self.assertAlmostEqual(a0.total_s, 0.1, places=6)
+        self.assertLess(a0.total_s, 0.1)
         self.assertEqual(res.served_by, "cloud")
 
-    def test_slow_error_body_does_not_block_the_fallback(self):
-        # The status line already says the edge failed. Waiting for its slow body must
-        # not use up the step budget: the body read stops and the cloud gets its turn.
-        res = self.run_step({"*/a0": {"status": 500, "delay_error_body": 2.0}},
-                            policy=EdgeFirst(self.edge, self.cloud),
-                            limits=Limits(ttft_deadline_s=5, step_deadline_s=1.0))
-        a0, a1 = res.attempts
-        self.assertEqual((a0.error_kind, a0.http_status), ("http_500", 500))
-        self.assertLess(a0.total_s, client_module._ERROR_BODY_WAIT + SLACK)
-        self.assertEqual((res.status, res.served_by), ("ok", "cloud"))
+    def test_stalled_error_body_does_not_block_the_fallback(self):
+        # The status line already says the edge failed; its body is only diagnostic and
+        # is not waited for. Even a short step budget leaves the cloud its turn.
+        for budget in (0.15, 1.0):
+            with self.subTest(step_budget=budget):
+                t = time.perf_counter()
+                res = self.run_step({"*/a0": {"status": 500, "delay_error_body": 2.0}},
+                                    policy=EdgeFirst(self.edge, self.cloud),
+                                    limits=Limits(ttft_deadline_s=5, step_deadline_s=budget))
+                elapsed = time.perf_counter() - t
+                a0, a1 = res.attempts
+                self.assertEqual((a0.error_kind, a0.http_status), ("http_500", 500))
+                self.assertLess(a0.total_s, 0.05)
+                self.assertEqual((res.status, res.served_by), ("ok", "cloud"))
+                self.assertLess(elapsed, budget)
+
+    def test_error_body_sent_with_the_headers_is_kept(self):
+        a = self.run_step({"*": {"status": 404, "error_body": "model not found"}}).attempts[0]
+        self.assertIn("model not found", a.error_msg)
 
     def test_http_error_status_after_the_limit_is_an_abort(self):
         res = self.run_step({"*/a0": {"status": 500, "delay_headers": 1.0}},
@@ -451,8 +460,9 @@ class TestReviewFindings(ClientTestCase):
         a = res.attempts[0]
         self.assertEqual((a.status, a.error_kind, a.cancelled_by_client),
                          ("aborted", "step_deadline", True))
-        self.assertAlmostEqual(a.total_s, 0.08, places=6)
-        self.assertEqual(a.n_chunks, 2)            # "c" arrived at ~0.1 s, after the limit
+        self.assertEqual(a.n_chunks, 2)            # "c" arrived at ~0.1 s, after the cutoff
+        self.assertLessEqual(a.t_last_token, a.t_start + a.step_deadline_s)   # logical cutoff
+        self.assertGreaterEqual(a.total_s, 0.08)   # t_end: when the attempt really ended
         self.assertEqual(res.failure_reason, "deadline_exhausted")
 
     def test_late_watchdog_first_token_deadline_still_falls_back(self):
@@ -462,16 +472,40 @@ class TestReviewFindings(ClientTestCase):
                                 limits=Limits(ttft_deadline_s=0.1))
         a0, a1 = res.attempts
         self.assertEqual((a0.error_kind, a0.n_chunks), ("ttft_deadline", 0))
-        self.assertAlmostEqual(a0.total_s, 0.1, places=6)
+        self.assertGreaterEqual(a0.total_s, 0.1)
+        self.assertGreaterEqual(a1.t_start, a0.t_end)
         self.assertEqual((a1.status, res.served_by), ("ok", "cloud"))
+
+    def test_late_cancellation_time_is_kept(self):
+        # The first token never comes in time and the watchdog only runs at ~0.3 s, so
+        # the socket is really closed then. The limit (0.1 s) classifies the attempt;
+        # total_s keeps the real 0.3 s, so recovery overhead is not hidden.
+        with late_watchdog(0.3):
+            res = self.run_step({"*/a0": {"delay_first": 2.0}},
+                                policy=EdgeFirst(self.edge, self.cloud),
+                                limits=Limits(ttft_deadline_s=0.1))
+        a0, a1 = res.attempts
+        self.assertEqual((a0.error_kind, a0.cancelled_by_client), ("ttft_deadline", True))
+        self.assertGreaterEqual(a0.total_s, 0.3)
+        self.assertLess(a0.total_s, 0.3 + SLACK)
+        self.assertGreaterEqual(a1.t_start, a0.t_end)
+        self.assertEqual(res.served_by, "cloud")
+
+    def test_on_time_watchdog_ends_close_to_the_limit(self):
+        res = self.run_step({"*/a0": {"delay_first": 2.0}},
+                            policy=EdgeFirst(self.edge, self.cloud),
+                            limits=Limits(ttft_deadline_s=0.1))
+        a0 = res.attempts[0]
+        self.assertGreaterEqual(a0.total_s, 0.1)
+        self.assertLess(a0.total_s, 0.1 + SLACK)
 
     def test_late_watchdog_stream_idle(self):
         with late_watchdog():
             res = self.run_step({"*": {"chunks": ["a", "b"], "gap": 0.2}},
                                 limits=Limits(stream_idle_s=0.1))
         a = res.attempts[0]
-        self.assertEqual((a.error_kind, a.n_chunks), ("stream_idle", 1))
-        self.assertAlmostEqual(a.t_end - a.t_first_token, 0.1, places=6)
+        self.assertEqual((a.error_kind, a.n_chunks), ("stream_idle", 1))   # "b" came at 0.2 s
+        self.assertGreaterEqual(a.t_end - a.t_last_token, a.stream_idle_s)
 
     def test_finish_exactly_at_the_limit_is_delivered(self):
         # Tie rule: an event at the limit's time is delivered, as in the mock.
@@ -480,7 +514,7 @@ class TestReviewFindings(ClientTestCase):
         client_module.OpenAIStreamClient._apply_limits(st, None, None, 10.0, None, None, 10.0)
         self.assertEqual(st.outcome[0], "ok")
 
-    # 3. Slow error body: see TestLimits.test_slow_error_body_does_not_block_the_fallback
+    # 3. Stalled error body: see TestLimits.test_stalled_error_body_does_not_block_the_fallback
 
     # 4. Token usage
     def test_later_partial_usage_does_not_erase_earlier_counts(self):
@@ -581,7 +615,7 @@ class TestReviewFindings(ClientTestCase):
         self.assertLess(elapsed, 0.2 + SLACK)          # really stopped waiting, not just recorded
         a0, a1 = res.attempts
         self.assertEqual(a0.error_kind, "ttft_deadline")
-        self.assertAlmostEqual(a0.total_s, 0.2, places=6)
+        self.assertGreaterEqual(a0.total_s, 0.2)
         self.assertEqual((a1.status, res.served_by), ("ok", "cloud"))
 
     def test_slow_name_lookup_is_a_connect_timeout(self):

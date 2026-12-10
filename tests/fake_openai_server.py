@@ -112,10 +112,15 @@ class FakeOpenAIServer:
             h.send_header("Content-Type", "application/json")
             h.send_header("Content-Length", str(len(payload)))
             h.send_header("Connection", "close")
-            h.end_headers()
-            h.wfile.flush()
-            time.sleep(s.get("delay_error_body", 0))
-            h.wfile.write(payload.encode())
+            h._headers_buffer.append(b"\r\n")      # end of headers, not sent yet
+            head, h._headers_buffer = b"".join(h._headers_buffer), []
+            if s.get("delay_error_body"):
+                h.wfile.write(head)                  # body stalls after the headers
+                h.wfile.flush()
+                time.sleep(s["delay_error_body"])
+                h.wfile.write(payload.encode())
+            else:                                    # like real servers: one write
+                h.wfile.write(head + payload.encode())
             h.wfile.flush()
             return
         h.send_response(200)
