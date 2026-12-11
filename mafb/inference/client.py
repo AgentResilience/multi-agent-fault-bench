@@ -14,8 +14,9 @@ Design notes
   watchdog thread per attempt shuts the socket down when a limit expires, so a blocked
   read is interrupted; the error that shutdown causes is never mistaken for a network
   error. The connect phase, including the name lookup, is bounded by the same limits.
-- Timestamps: time.time() is read once at t_start; every later time is t_start plus a
-  time.perf_counter() difference (section 4.1).
+- Timestamps: every epoch time is the process's one wall-clock anchor plus a
+  time.perf_counter() difference (mafb.inference.clock, section 4.1), so a wall-clock
+  jump during a run cannot misalign records. Durations are perf_counter differences.
 - Tie rule, the same as the mock: when two limits expire at the same moment, the ranking
   is step_deadline > ttft_deadline > stream_idle > read_timeout > connect_timeout.
 
@@ -38,7 +39,7 @@ from functools import partial
 from typing import List, Optional, Protocol
 from urllib.parse import urlsplit
 
-from . import ids
+from . import clock, ids
 from .log import AttemptLogWriter
 from .types import (SCHEMA_VERSION, AttemptRecord, EdgeFirst, Endpoint, Limits, Single,
                     StepContext, StepResult)
@@ -244,12 +245,11 @@ class OpenAIStreamClient:
             rec.prompt_tokens_computed = self.token_counter.count_prompt(messages)
 
         st = _AttemptState()
-        wall0, perf0 = time.time(), time.perf_counter()     # section 4.1: one wall read
-        rec.t_start = wall0
+        perf0 = time.perf_counter()
+        rec.t_start = clock.to_epoch(perf0)       # section 4.1: the process's one anchor
         st.t_start = perf0
 
-        def epoch(p):
-            return wall0 + (p - perf0)
+        epoch = clock.to_epoch
 
         if step_deadline_at is None and limits.step_deadline_s is not None:
             step_deadline_at = perf0 + limits.step_deadline_s

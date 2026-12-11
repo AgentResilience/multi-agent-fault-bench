@@ -50,10 +50,9 @@ import json
 import math
 import re
 import threading
-import time
 from typing import Dict, List, Optional
 
-from . import ids
+from . import clock, ids
 from .log import AttemptLogWriter
 from .types import (SCHEMA_VERSION, AttemptRecord, EdgeFirst, Endpoint, Limits,
                     Single, StepContext, StepResult)
@@ -154,7 +153,7 @@ class MockInferenceClient:
         self.default_answer = default_answer
         self.log = AttemptLogWriter(log_path) if log_path else None
         self._lock = threading.Lock()
-        self.start_time = time.time() if start_time is None else float(start_time)
+        self.start_time = clock.now() if start_time is None else float(start_time)
         self._clock: Dict[str, float] = {}      # workflow_id -> simulated time
 
     def now(self, workflow_id: str) -> float:
