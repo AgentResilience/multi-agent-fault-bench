@@ -7,13 +7,13 @@ from functools import partial
 import json
 import math
 from pathlib import Path
-from time import monotonic, time
 from typing import Callable
 
 from . import agents
 from ._output import parse_verdict
 from ._record_validation import TIME_TOLERANCE
 from .evaluator import EVALUATOR_VERSION, evaluate, extract_ground_truth
+from .inference import clock as inference_clock
 from .inference import (
     SCHEMA_VERSION, EdgeFirst, Endpoint, InferenceClient, Limits, MockInferenceClient,
     Single, StepContext, ids,
@@ -77,9 +77,9 @@ def run_workflow(
     if mock_clock:
         clock = partial(client.now, workflow_id)
     if clock is None:
-        clock = monotonic
+        clock = inference_clock.perf
         clock_start = clock()
-        start = time()
+        start = inference_clock.to_epoch(clock_start)
     else:
         clock_start = start = clock()
     steps = []

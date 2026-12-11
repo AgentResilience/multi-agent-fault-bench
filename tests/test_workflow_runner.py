@@ -164,8 +164,9 @@ class TestWorkflowRunner(unittest.TestCase):
 
     def test_real_workflow_clock_uses_elapsed_time_with_epoch_anchor(self):
         client = Scripted([])
-        with patch("mafb.workflow.time", side_effect=[100, 40, 30, 20]), \
-             patch("mafb.workflow.monotonic", side_effect=[10, 10, 10.25, 10.5], create=True):
+        with patch("mafb.inference.clock.WALL_ANCHOR", 100), \
+             patch("mafb.inference.clock.PERF_ANCHOR", 10), \
+             patch("mafb.inference.clock.perf", side_effect=[10, 10, 10.25, 10.5]):
             workflow = run_workflow(client, TASK, "run", 0, Single(EDGE), workflow_deadline_s=0)
         self.assertEqual(client.calls, [])
         self.assertEqual((workflow["t_start"], workflow["t_end"], workflow["total_s"]), (100, 100.5, .5))
