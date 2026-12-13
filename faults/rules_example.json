@@ -1,0 +1,7 @@
+{
+  "_comment": "Event-aligned faults (Interface doc 6.3): rules are matched against each connection's X-Fault-Key; a rule fires when SHA-256(seed, rule id, fault key) < p, so the same attempts are hit on every machine. The first matching rule that fires is applied.",
+  "rules": [
+    {"id": "r1", "match": {"role": "worker", "attempt": 0}, "action": "refuse", "p": 0.3},
+    {"id": "r2", "match": {"role": "checker"}, "action": "reset_after_events", "n": 20, "p": 0.3}
+  ]
+}
