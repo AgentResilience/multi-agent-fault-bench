@@ -21,6 +21,7 @@ Usage:
 """
 import argparse
 import csv
+import ipaddress
 import json
 import os
 import platform
@@ -30,6 +31,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import matplotlib
 matplotlib.use("Agg")
@@ -57,10 +59,38 @@ def warn_if_buffered(r):
               file=sys.stderr)
 
 
-def session():
-    if not hasattr(_local, "s"):
-        _local.s = requests.Session()
-    return _local.s
+def is_loopback(url):
+    """True for localhost, 127.x.x.x and ::1, where the fault proxy and local servers listen."""
+    host = (urlsplit(url or "").hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _session_key(url):
+    return "local" if is_loopback(url) else "remote"
+
+
+def session(url=None):
+    """Per-thread session. Loopback URLs ignore proxy env vars (HTTP_PROXY, http_proxy, ...):
+    a VPN or system proxy would otherwise carry local traffic and add its own latency."""
+    key = _session_key(url)
+    s = getattr(_local, key, None)
+    if s is None:
+        s = requests.Session()
+        s.trust_env = key == "remote"
+        setattr(_local, key, s)
+    return s
+
+
+def drop_session(url=None):
+    """Close this thread's session for url, e.g. after a broken keep-alive connection."""
+    s = _local.__dict__.pop(_session_key(url), None)
+    if s is not None:
+        s.close()
 
 
 def stream_once(url, headers, payload, connect_timeout, read_timeout):
@@ -70,8 +100,8 @@ def stream_once(url, headers, payload, connect_timeout, read_timeout):
            "resp_bytes": 0, "error": ""}
     t0 = time.perf_counter()
     try:
-        with session().post(url, headers=headers, json=payload, stream=True,
-                            timeout=(connect_timeout, read_timeout)) as r:
+        with session(url).post(url, headers=headers, json=payload, stream=True,
+                               timeout=(connect_timeout, read_timeout)) as r:
             rec["status"] = r.status_code
             if r.status_code != 200:
                 rec["error"] = r.text[:300].replace("\n", " ")
@@ -102,8 +132,7 @@ def stream_once(url, headers, payload, connect_timeout, read_timeout):
     except (requests.RequestException, json.JSONDecodeError, ConnectionError) as e:
         rec["status"] = -1         # connection failed, timed out, or stream broke
         rec["error"] = f"{type(e).__name__}: {e}"[:300]
-        session().close()          # drop a possibly broken keep-alive connection
-        _local.__dict__.pop("s", None)
+        drop_session(url)          # drop a possibly broken keep-alive connection
     finally:
         rec["total_s"] = time.perf_counter() - t0
     return rec
