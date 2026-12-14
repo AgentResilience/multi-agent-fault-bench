@@ -21,7 +21,7 @@ from test_inference_types import check_invariants     # also puts the repo on sy
 import faultproxy
 from fake_openai_server import FakeOpenAIServer
 from mafb.inference import (EdgeFirst, Endpoint, Limits, OpenAIStreamClient, Single,
-                            StepContext, ids)
+                            StepContext, clock, ids)
 from mafb.validate import validate_record
 
 MSGS = [{"role": "user", "content": "What is 12 + 6?"}]
@@ -335,7 +335,9 @@ class TestTagging(ProxyTest):
         self.assertEqual([e["event"] for e in conn],
                          ["conn_open", "request_forwarded", "conn_close"])
         for e in conn:
-            self.assertEqual((e["attempt_id"], e["fault_key"]), (a.attempt_id, a.fault_key))
+            self.assertEqual((e["attempt_id"], e["fault_key"], e["tag_source"]),
+                             (a.attempt_id, a.fault_key, "header"))
+        self.assertTrue(all(e["tag_source"] == "" for e in events if e["conn"] == "-1"))
         ids_ = [e["event_id"] for e in events]
         self.assertEqual(len(ids_), len(set(ids_)))
         self.assertTrue(all(i.startswith("edge:") for i in ids_))
@@ -359,8 +361,38 @@ class TestTagging(ProxyTest):
         self.assertTrue(reply.startswith(b"HTTP/1.1 200"), reply[:80])
         self.assertEqual(self.server.requests[0][0]["x-attempt-id"], "run/t1/r0/worker0/a0")
         opened, = [e for e in events if e["event"] == "conn_open"]
-        self.assertEqual((opened["attempt_id"], opened["fault_key"]), ("", ""))
+        self.assertEqual((opened["attempt_id"], opened["fault_key"], opened["tag_source"]),
+                         ("", "", "unavailable"))
         self.assertEqual([e for e in events if e["event"] == "rule_fired"], [])
+
+
+    def test_tags_survive_an_interrupted_head(self):
+        # Complete tag lines have arrived but not the end of the head when the outage
+        # resets the connection: the reset is still attributed, marked as partial.
+        cfg = {"outages": [{"start_s": 0.3, "duration_s": 0.4}], "outage_mode": "reset"}
+        with RunningProxy(self.server.port, cfg) as proxy:
+            partial = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+            partial.sendall(b"POST /v1/chat/completions HTTP/1.1\r\n"
+                            b"X-Attempt-ID: run/t1/r0/worker0/a0\r\n"
+                            b"X-Fault-Key: t1/r0/worker0/a0\r\nContent-Le")
+            silent = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+            silent.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Attempt-ID: run/t2")
+            time.sleep(0.5)
+            partial.close()
+            silent.close()
+        resets = {e["conn"]: e for e in proxy.named("conn_reset_by_outage")}
+        self.assertEqual(len(resets), 2)
+        got = sorted((e["attempt_id"], e["fault_key"], e["tag_source"]) for e in resets.values())
+        self.assertEqual(got, [("", "", "unavailable"),
+                               ("run/t1/r0/worker0/a0", "t1/r0/worker0/a0", "partial")])
+
+    def test_untagged_client_is_marked_absent(self):
+        with RunningProxy(self.server.port) as proxy:
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
+                s.sendall(request_bytes())
+                read_all(s)
+        opened, = proxy.named("conn_open")
+        self.assertEqual((opened["attempt_id"], opened["tag_source"]), ("", "absent"))
 
 
 class TestRuleActions(ProxyTest):
@@ -451,6 +483,90 @@ class TestRuleActions(ProxyTest):
             a, = self.complete(proxy).attempts
         self.assertEqual(proxy.named("conn_reset_by_rule"), [])
         self.assertEqual((a.status, a.content), ("ok", "one two three four five"))
+        self.assertEqual(self.not_applied(proxy, a), {"reason": "stream_ended",
+                                                      "content_events": 5})
+
+    def not_applied(self, proxy, attempt):
+        row, = proxy.named("rule_not_applied")
+        self.assertEqual(row["attempt_id"], attempt.attempt_id)
+        return json.loads(row["detail"])
+
+    def test_reset_is_not_delayed(self):
+        # The reset follows the n-th event at once (it used to wait 50 ms), so a short step
+        # budget sees a cut stream rather than running out first.
+        with RunningProxy(self.server.port, self.rule("reset_after_events", n=1,
+                                                      match={})) as proxy:
+            results = [self.complete(proxy, Limits(ttft_deadline_s=None, step_deadline_s=0.1),
+                                     context=ctx(task=f"t{k}")).attempts[0] for k in range(5)]
+        self.assertEqual({(a.status, a.error_kind) for a in results},
+                         {("transport_error", "stream_cut")})
+        gaps = sorted(a.t_end - a.t_last_token for a in results)
+        self.assertLess(gaps[2], 0.03, gaps)               # median; 50 ms or more before
+        self.assertEqual(len(proxy.named("conn_reset_by_rule")), 5)
+        self.assertEqual(proxy.named("rule_not_applied"), [])
+
+    def test_rule_not_applied_when_the_client_left_first(self):
+        # The client gives up (stream idle) before the 4th event: no reset is claimed.
+        self.server.scripts["*"] = {"chunks": ["one ", "two ", "three ", "four "], "gap": 0.4}
+        with RunningProxy(self.server.port, self.rule("reset_after_events", n=4)) as proxy:
+            a, = self.complete(proxy, Limits(ttft_deadline_s=None, stream_idle_s=0.2)).attempts
+        self.assertEqual((a.status, a.error_kind), ("aborted", "stream_idle"))
+        self.assertEqual(proxy.named("conn_reset_by_rule"), [])
+        self.assertEqual(self.not_applied(proxy, a)["reason"], "client_gone")
+
+    def test_cut_is_not_claimed_for_a_client_that_already_left(self):
+        # The moment of the cut itself: the client is gone, so no reset is logged.
+        async def scenario(proxy):
+            proxy.gate = asyncio.Event()
+            proxy.gate.set()
+            served = asyncio.Event()
+
+            async def close_at_once(r, w):
+                w.close()
+                await w.wait_closed()
+                served.set()
+
+            server = await asyncio.start_server(close_at_once, "127.0.0.1", 0)
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", server.sockets[0].getsockname()[1])
+            conn = faultproxy.Conn(7, writer)
+            conn.counter, conn.cut_action = faultproxy.ContentEvents(2), "reset"
+            conn.client_gone.set()
+            proxy.tags[7] = ("run/t1/r0/checker0/a0", "t1/r0/checker0/a0", "header")
+            await proxy.cut(conn)
+            await served.wait()                     # the server side is closed too
+            writer.close()
+            await writer.wait_closed()
+            server.close()
+            await server.wait_closed()
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "events.csv"
+            proxy = faultproxy.Proxy(("127.0.0.1", 0), ("127.0.0.1", 9),
+                                     faultproxy.Faults({}, 0), str(log), "edge")
+            asyncio.run(scenario(proxy))
+            proxy.log_file.close()
+            with open(log, newline="") as f:
+                events = list(csv.DictReader(f))
+        self.assertEqual([e["event"] for e in events], ["proxy_start", "rule_not_applied"])
+        self.assertEqual(json.loads(events[1]["detail"])["reason"], "client_gone")
+        self.assertEqual(events[1]["attempt_id"], "run/t1/r0/checker0/a0")
+
+    def test_rule_not_applied_when_the_server_is_down(self):
+        from fake_openai_server import closed_port
+        with RunningProxy(closed_port(), self.rule("reset_after_events", n=2)) as proxy:
+            a, = self.complete(proxy).attempts
+        self.assertEqual(a.status, "transport_error")
+        self.assertEqual([e["event"] for e in proxy.events() if e["conn"] != "-1"],
+                         ["rule_fired", "upstream_connect_failed", "rule_not_applied"])
+        self.assertEqual(self.not_applied(proxy, a)["reason"], "upstream_failed")
+
+    def test_rule_not_applied_to_an_error_response(self):
+        self.server.scripts["*"] = {"status": 503}
+        with RunningProxy(self.server.port, self.rule("stall_after_events", n=0)) as proxy:
+            a, = self.complete(proxy).attempts
+        self.assertEqual(a.error_kind, "http_503")
+        self.assertEqual(self.not_applied(proxy, a)["reason"], "not_200")
 
     def test_stop_resets_connections_that_would_never_end(self):
         # A blackholed client that never gives up must not keep the proxy from stopping.
@@ -501,9 +617,11 @@ class TestWallClockOutages(ProxyTest):
 
     def test_blackhole_holds_and_resumes(self):
         with RunningProxy(self.server.port, self.outage("blackhole")) as proxy:
-            t0 = time.time()
+            t0 = clock.now()                   # the records' timeline, not the live wall clock
             open_, new = self.run_two(proxy)
         held, = proxy.named("held_in_outage")
+        frozen, = proxy.named("conn_frozen_by_outage")
+        self.assertEqual(frozen["attempt_id"], open_.attempt_id)
         end, = proxy.named("outage_end")
         self.assertEqual(proxy.named("conn_reset_by_outage"), [])
         self.assertEqual((open_.status, new.status), ("ok", "ok"))
@@ -534,6 +652,42 @@ class TestWallClockOutages(ProxyTest):
         left, = proxy.named("client_left_while_held")
         self.assertEqual(left["attempt_id"], new.attempt_id)
         self.assertEqual([h["x-attempt-id"] for h, _ in self.server.requests], [open_.attempt_id])
+
+    def test_abandoned_request_on_a_frozen_connection_is_dropped(self):
+        # The head went upstream before the window; the body arrives while frozen and the
+        # client leaves: the body must not be completed upstream after recovery.
+        with RunningProxy(self.server.port, self.outage("blackhole", start=0.3,
+                                                        duration=0.6)) as proxy:
+            raw = request_bytes("run/t1/r0/worker0/a0", "t1/r0/worker0/a0")
+            split = raw.index(b"\r\n\r\n") + 4
+            s = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+            s.sendall(raw[:split])
+            time.sleep(0.45)
+            s.sendall(raw[split:])
+            time.sleep(0.1)
+            s.close()
+            time.sleep(0.8)                                # past the end of the window
+        dropped, = proxy.named("request_dropped_client_left")
+        frozen, = proxy.named("conn_frozen_by_outage")
+        self.assertEqual(json.loads(dropped["detail"]),
+                         {"queued_bytes": len(raw) - split, "forwarded_bytes": split})
+        self.assertEqual({dropped["attempt_id"], frozen["attempt_id"]}, {"run/t1/r0/worker0/a0"})
+        for _, body in self.server.requests:              # never a complete request
+            self.assertNotIn("messages", body)
+
+    def test_abandoned_queued_request_is_dropped(self):
+        # With a one-way delay, the whole request is still queued when the window opens.
+        cfg = self.outage("blackhole", start=0.3, duration=0.6, delay_ms=400)
+        with RunningProxy(self.server.port, cfg) as proxy:
+            time.sleep(0.15)
+            s = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+            s.sendall(request_bytes("run/t1/r0/worker0/a0", "t1/r0/worker0/a0"))
+            time.sleep(0.4)
+            s.close()
+            time.sleep(0.8)
+        self.assertEqual(len(proxy.named("request_dropped_client_left")), 1)
+        self.assertEqual(proxy.named("request_forwarded"), [])
+        self.assertEqual(self.server.requests, [])
 
     def test_body_sent_while_held_is_forwarded(self):
         # A request whose body arrives during the window reaches the server whole.

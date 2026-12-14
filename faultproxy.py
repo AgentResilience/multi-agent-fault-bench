@@ -7,9 +7,10 @@ Sits between the client and an inference server and injects:
   - wall-clock outages, scheduled in seconds from the proxy's start:
       reset      open connections are reset and new ones refused with a reset
       blackhole  a shared gate stops forwarding in both directions on every connection,
-                 open or new; nothing is closed. When the window ends, blackhole_end
-                 decides: "resume" (default) opens the gate, so held bytes flow and held
-                 connections go upstream; "reset" resets every stalled connection.
+                 open (conn_frozen_by_outage) or new (held_in_outage); nothing is
+                 closed. When the window ends, blackhole_end decides: "resume" (default)
+                 opens the gate, so held bytes flow and held connections go upstream;
+                 "reset" resets every stalled connection.
   - event-aligned rules, checked against each connection's attempt (Interface doc 6.3):
       {"rules": [{"id": "r1", "match": {"role": "worker", "attempt": 0},
                   "action": "refuse", "p": 0.3}, ...]}
@@ -25,9 +26,12 @@ Sits between the client and an inference server and injects:
     SHA-256(seed, rule_id, fault_key) < p (mafb.inference.ids.fault_fires), so the same
     attempt gets the same fault on every machine and in any order; the first rule that
     matches and fires is applied. Connections without an X-Fault-Key are never matched.
-    rule_fired records the decision; conn_reset_by_rule and conn_stalled_by_rule record
-    the cut itself, which does not happen if the response has fewer than n content
-    events or is not a 200.
+    rule_fired records the decision. For reset/stall rules exactly one outcome follows:
+    conn_reset_by_rule or conn_stalled_by_rule when the cut was applied to a client that
+    was still connected, or rule_not_applied with the reason (stream_ended: fewer than n
+    content events, not_200, unparseable, client_gone, connection_reset or
+    upstream_failed). The reset follows the n-th event as soon as the client has
+    acknowledged it, with no pause.
 
 Every connection is tagged before any fault decision: the proxy reads the request
 head (at most 1 s and 64 KiB), takes X-Attempt-ID and X-Fault-Key from it and then
@@ -35,10 +39,13 @@ forwards it unchanged. Every event row carries event_id, attempt_id and fault_ke
 analysis joins faults to attempts by attempt ID rather than by time. This relies on one
 attempt per connection, which the client guarantees with "Connection: close"; further
 requests on a kept-alive connection would share the first one's tags and rule decision.
-A held connection whose client gives up during a blackhole window is dropped rather
-than sent upstream when the window ends. Timestamps use
-the process's one clock anchor (mafb.inference.clock), and the outage schedule follows
-elapsed time, so a wall-clock jump moves neither.
+A client that gives up while held or frozen in a blackhole window never has (the rest
+of) its request sent upstream afterwards (client_left_while_held,
+request_dropped_client_left, which also records how many bytes had already gone up).
+If a connection is cut before its request head is complete, its events keep the tags
+from the header lines that did arrive; the tag_source column says how complete they
+are. Timestamps use the process's one clock anchor (mafb.inference.clock), and the
+outage schedule follows elapsed time, so a wall-clock jump moves neither.
 
 Runs without root, so it works in WSL and in CI. It does not drop individual
 packets (TCP retransmits would hide that anyway); use Linux `tc netem` on a real
@@ -52,6 +59,11 @@ import argparse
 import asyncio
 import csv
 import json
+try:
+    import fcntl
+    import termios
+except ImportError:                               # Windows: no TIOCOUTQ
+    pass
 import math
 import random
 import re
@@ -64,13 +76,19 @@ from dataclasses import dataclass
 from mafb.inference import clock, ids
 
 LOG_FIELDS = ["epoch_s", "elapsed_s", "event", "conn", "detail",
-              "event_id", "attempt_id", "fault_key", "rule_id"]
+              "event_id", "attempt_id", "fault_key", "rule_id", "tag_source"]
+# tag_source of a connection event: where its attempt_id/fault_key come from.
+#   header       the request head was complete and carried the tags
+#   absent       the request head was complete and had no X-Attempt-ID (untagged client)
+#   partial      the head was not complete yet; tags come from its complete header lines
+#   unavailable  no complete tag line had arrived (attribution is unknown, not absent)
+# Proxy-wide events (conn -1) leave it empty.
 OUTAGE_MODES = ("reset", "blackhole")
 BLACKHOLE_ENDS = ("resume", "reset")
 
 HEAD_WAIT_S = 1.0             # how long the proxy waits for the request head
 MAX_HEAD = 65536              # request and response heads larger than this are not parsed
-CUT_PAUSE_S = 0.05            # lets forwarded bytes reach the client before a rule's reset
+FLUSH_WAIT_S = 0.2            # at most this long for the client to acknowledge bytes before a reset
 _TAG_VALUE = re.compile(r"[^\x00-\x1f\x7f]{1,1024}")
 _FAULT_KEY = re.compile(r"(?P<task>[^/]+)/r(?P<rep>\d+)/(?P<role>[a-z_]+)(?P<retry>\d+)"
                         r"/a(?P<attempt>\d+)")
@@ -203,10 +221,20 @@ def parse_tags(head):
     return found.get(b"x-attempt-id", ""), found.get(b"x-fault-key", "")
 
 
-async def read_head(reader):
+def tag_state(head):
+    """(attempt_id, fault_key, tag_source) for the request head read so far."""
+    attempt_id, fault_key = parse_tags(head)
+    if b"\r\n\r\n" in head:
+        return attempt_id, fault_key, "header" if attempt_id else "absent"
+    return attempt_id, fault_key, "partial" if attempt_id else "unavailable"
+
+
+async def read_head(reader, progress=None):
     """Read until the end of the request head, 64 KiB or 1 s, whichever comes first.
 
-    Returns the bytes read; they are forwarded unchanged."""
+    progress(bytes so far) is called after every read, so tags from complete header lines
+    are known even if the head is interrupted. Returns the bytes read; they are
+    forwarded unchanged."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + HEAD_WAIT_S
     buf = b""
@@ -221,6 +249,8 @@ async def read_head(reader):
         if not data:
             break
         buf += data
+        if progress is not None:
+            progress(buf)
     return buf
 
 
@@ -238,6 +268,7 @@ class ContentEvents:
         self.n = n
         self.count = 0
         self.done = False
+        self.outcome = None          # "not_200" or "unparseable" when it stops looking
         self._head = b""
         self._in_body = False
         self._chunked = False
@@ -257,7 +288,7 @@ class ContentEvents:
                 if stop < 0:
                     self._head = combined
                     if len(combined) > MAX_HEAD:
-                        self.done = True
+                        self.done, self.outcome = True, "unparseable"
                     return None
                 i += stop + 4 - len(self._head)
                 lines = combined[:stop].split(b"\r\n")
@@ -270,7 +301,7 @@ class ContentEvents:
                         self._chunked = True
                 self._head, self._in_body = b"", True
                 if not status_ok:
-                    self.done = True
+                    self.done, self.outcome = True, "not_200"
                     return None
                 if self.n == 0:
                     self.done = True
@@ -282,14 +313,14 @@ class ContentEvents:
                 if nl < 0:
                     self._size_line += raw[i:]
                     if len(self._size_line) > 1024:
-                        self.done = True
+                        self.done, self.outcome = True, "unparseable"
                     return None
                 line, self._size_line = self._size_line + raw[i:nl], b""
                 i = nl + 1
                 try:
                     size = int(line.split(b";")[0].strip(), 16)
                 except ValueError:
-                    self.done = True
+                    self.done, self.outcome = True, "unparseable"
                     return None
                 if size <= 0:
                     self.done = True             # last chunk: the cut point was never reached
@@ -318,7 +349,7 @@ class ContentEvents:
             if nl < 0:
                 self._line += raw[i:stop]
                 if len(self._line) > (1 << 20):
-                    self.done = True
+                    self.done, self.outcome = True, "unparseable"
                 return None
             line, self._line = (self._line + raw[i:nl]).strip(), b""
             i = nl + 1
@@ -435,6 +466,25 @@ class Faults:
 
 
 # ------------------------------------------------------------------ proxy
+async def flushed(writer):
+    """Wait (at most FLUSH_WAIT_S) until everything written to writer has been
+    acknowledged by the peer, so a reset that follows loses none of it."""
+    transport = writer.transport
+    sock = writer.get_extra_info("socket")
+    end = time.monotonic() + FLUSH_WAIT_S
+    while time.monotonic() < end and not transport.is_closing():
+        unsent = transport.get_write_buffer_size()
+        if not unsent and sock is not None:
+            try:                                  # Linux: bytes not yet acknowledged
+                unsent = struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ,
+                                                        b"\0\0\0\0"))[0]
+            except (NameError, OSError, ValueError):
+                unsent = 0                        # elsewhere: the kernel has the bytes
+        if not unsent:
+            return
+        await asyncio.sleep(0.0005)
+
+
 def hard_reset(writer):
     """Close with a TCP reset (RST) rather than a FIN, discarding anything unsent."""
     if writer is None:
@@ -458,6 +508,10 @@ class Conn:
         self.down_delay = 0.0                    # delay_first_byte_ms, in seconds
         self.counter = None                      # ContentEvents for reset/stall rules
         self.cut_action = None                   # "reset" or "stall"
+        self.cut_done = False
+        self.not_applied_reason = None
+        self.up_bytes = 0                        # request bytes forwarded upstream
+        self.admitted = False                    # past the outage checks and rules
         self.forwarded = False
         self.killed = False
 
@@ -472,6 +526,7 @@ class Proxy:
         self.f = faults
         self.name = name
         self.conns = {}
+        self.handlers = set()                     # running handle() tasks
         self.tags = {}
         self.next_id = 0
         self.seq = 0
@@ -484,9 +539,10 @@ class Proxy:
 
     def event(self, name, conn, detail="", rule_id=""):
         self.seq += 1
-        attempt_id, fault_key = self.tags.get(conn, ("", ""))
+        attempt_id, fault_key, source = self.tags.get(
+            conn, ("", "", "" if conn == -1 else "unavailable"))
         self.log.writerow([f"{clock.now():.6f}", f"{self.f.elapsed():.6f}", name, conn, detail,
-                           f"{self.name}:{self.seq}", attempt_id, fault_key, rule_id])
+                           f"{self.name}:{self.seq}", attempt_id, fault_key, rule_id, source])
         self.log_file.flush()
 
     async def pump(self, conn, reader, writer, direction, first=b""):
@@ -548,11 +604,24 @@ class Proxy:
                 await self.gate.wait()            # blackhole window: hold, never close
                 if conn.killed:
                     break
+                if up and conn.client_gone.is_set():
+                    # The client has gone (e.g. it gave up while frozen): its queued request
+                    # bytes would only load the server, so they are dropped, not forwarded.
+                    queued = len(data) if isinstance(data, bytes) else 0
+                    while not queue.empty():
+                        _, rest = queue.get_nowait()
+                        queued += len(rest) if isinstance(rest, bytes) else 0
+                    if queued:
+                        self.event("request_dropped_client_left", conn.cid, json.dumps(
+                            {"queued_bytes": queued, "forwarded_bytes": conn.up_bytes}))
+                    break
                 if data is _CUT:
                     await self.cut(conn)
                     break
                 writer.write(data)
                 await writer.drain()
+                if up:
+                    conn.up_bytes += len(data)
                 if up and not conn.forwarded:
                     conn.forwarded = True
                     self.event("request_forwarded", conn.cid)
@@ -564,24 +633,41 @@ class Proxy:
             pass
         finally:
             rtask.cancel()
+            if counter is not None and not conn.cut_done:
+                # Every reset/stall rule_fired ends in exactly one of conn_reset_by_rule,
+                # conn_stalled_by_rule or rule_not_applied (with the reason).
+                conn.cut_done = True
+                reason = ("connection_reset" if conn.killed else
+                          "client_gone" if conn.client_gone.is_set() else
+                          counter.outcome or "stream_ended")
+                self.event("rule_not_applied", conn.cid, json.dumps(
+                    {"reason": reason, "content_events": counter.count}))
             try:
                 writer.close()
             except Exception:
                 pass
 
     async def cut(self, conn):
-        """Apply a reset/stall rule once the n-th content event has been forwarded."""
-        w = conn.cwriter
-        while w.transport.get_write_buffer_size() and not w.transport.is_closing():
-            await asyncio.sleep(0.005)
+        """Apply a reset/stall rule once the n-th content event has been forwarded.
+
+        No artificial pause: the reset follows as soon as the client has acknowledged the
+        forwarded bytes (a reset discards unsent ones; acknowledged ones stay readable).
+        If the client has already gone, the rule is logged as not applied."""
+        conn.cut_done = True
+        await flushed(conn.cwriter)
+        if conn.client_gone.is_set() or conn.cwriter.transport.is_closing():
+            self.event("rule_not_applied", conn.cid, json.dumps(
+                {"reason": "client_gone", "content_events": conn.counter.count}))
+            return
         if conn.cut_action == "reset":
-            await asyncio.sleep(CUT_PAUSE_S)
-            self.event("conn_reset_by_rule", conn.cid)
+            self.event("conn_reset_by_rule", conn.cid,
+                       json.dumps({"content_events": conn.counter.count}))
             conn.killed = True
             hard_reset(conn.cwriter)
             hard_reset(conn.swriter)
         else:
-            self.event("conn_stalled_by_rule", conn.cid)
+            self.event("conn_stalled_by_rule", conn.cid,
+                       json.dumps({"content_events": conn.counter.count}))
             await conn.client_gone.wait()         # silent until the client gives up
 
     async def wait_gate(self, conn, creader):
@@ -631,9 +717,18 @@ class Proxy:
         self.next_id += 1
         conn = Conn(cid, cwriter)
         self.conns[cid] = conn
+        task = asyncio.current_task()
+        self.handlers.add(task)
         try:
             await self._serve(conn, creader)
         finally:
+            self.handlers.discard(task)
+            if conn.counter is not None and not conn.cut_done:   # pumps never ran
+                conn.cut_done = True
+                reason = conn.not_applied_reason or (
+                    "connection_reset" if conn.killed else "client_gone")
+                self.event("rule_not_applied", cid, json.dumps(
+                    {"reason": reason, "content_events": conn.counter.count}))
             if not cwriter.transport.is_closing():
                 cwriter.close()                   # every path ends with the client closed
             self.conns.pop(cid, None)
@@ -641,8 +736,12 @@ class Proxy:
 
     async def _serve(self, conn, creader):
         cid, cwriter = conn.cid, conn.cwriter
-        head = await read_head(creader)           # tag first: before any fault decision
-        self.tags[cid] = parse_tags(head)
+        def progress(buf):                        # tags as soon as their lines are complete
+            self.tags[cid] = tag_state(buf)
+
+        self.tags[cid] = tag_state(b"")
+        head = await read_head(creader, progress)  # tag first: before any fault decision
+        self.tags[cid] = tag_state(head)
         fault_key = self.tags[cid][1]
         if conn.killed:                           # reset by an outage while being tagged
             return
@@ -676,10 +775,12 @@ class Proxy:
                 conn.counter = ContentEvents(int(rule.value))
                 conn.cut_action = "reset" if rule.action == "reset_after_events" else "stall"
 
+        conn.admitted = True
         try:
             sreader, swriter = await asyncio.open_connection(*self.target)
         except OSError as e:
             self.event("upstream_connect_failed", cid, str(e))
+            conn.not_applied_reason = "upstream_failed"
             hard_reset(cwriter)
             return
         if conn.killed or cwriter.transport.is_closing():
@@ -716,6 +817,9 @@ class Proxy:
                 self.cut_all()
             else:
                 self.gate.clear()
+                for cid, conn in list(self.conns.items()):   # in flight: frozen, not closed
+                    if conn.admitted and not conn.killed:
+                        self.event("conn_frozen_by_outage", cid)
             await asyncio.sleep(max(0, e - self.f.elapsed()))
             if self.f.mode == "blackhole":
                 if self.f.blackhole_end == "reset":
@@ -761,6 +865,12 @@ class Proxy:
                 if not self.conns:
                     break
                 await asyncio.sleep(0.01)
+            # Anything still running (e.g. a connection accepted while stopping) is
+            # cancelled and awaited, so every client socket is closed before the loop ends.
+            pending = list(self.handlers)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         clock_task.cancel()
         self.event("proxy_stop", -1)
         self.log_file.close()
