@@ -268,7 +268,7 @@ class ContentEvents:
         self.n = n
         self.count = 0
         self.done = False
-        self.outcome = None          # "not_200" or "unparseable" when it stops looking
+        self.outcome = None          # "stream_ended", "not_200" or "unparseable"
         self._head = b""
         self._in_body = False
         self._chunked = False
@@ -322,8 +322,8 @@ class ContentEvents:
                 except ValueError:
                     self.done, self.outcome = True, "unparseable"
                     return None
-                if size <= 0:
-                    self.done = True             # last chunk: the cut point was never reached
+                if size <= 0:                    # last chunk: the cut point was never reached
+                    self.done, self.outcome = True, "stream_ended"
                     return None
                 self._chunk_left, self._chunk_state = size, "data"
             elif self._chunk_state == "data":
@@ -367,6 +367,7 @@ class ContentEvents:
             return False
         data = text[5:].strip()
         if data == b"[DONE]" and not self._pending:
+            self.done, self.outcome = True, "stream_ended"
             return False
         self._pending.append(data)
         try:
@@ -637,9 +638,11 @@ class Proxy:
                 # Every reset/stall rule_fired ends in exactly one of conn_reset_by_rule,
                 # conn_stalled_by_rule or rule_not_applied (with the reason).
                 conn.cut_done = True
+                # What the response showed comes first: a client that closes right after
+                # [DONE] is not a reason the rule was skipped.
                 reason = ("connection_reset" if conn.killed else
-                          "client_gone" if conn.client_gone.is_set() else
-                          counter.outcome or "stream_ended")
+                          counter.outcome or
+                          ("client_gone" if conn.client_gone.is_set() else "stream_ended"))
                 self.event("rule_not_applied", conn.cid, json.dumps(
                     {"reason": reason, "content_events": counter.count}))
             try:

@@ -296,6 +296,23 @@ class TestContentEvents(unittest.TestCase):
         self.check(self.stream(blank=False))
         self.check(self.stream(crlf=True))
 
+    def test_the_end_of_the_response_is_recognised(self):
+        # [DONE] or the last chunk ends the response before n was reached, so the proxy
+        # can say "stream_ended" even if the client closes at the same moment.
+        for chunked in (True, False):
+            raw, ends, _ = sse_response(self.stream(), chunked=chunked)
+            for sizes in self.splits(raw, 3):
+                with self.subTest(chunked=chunked, sizes=len(sizes)):
+                    counter = faultproxy.ContentEvents(50)
+                    pos = 0
+                    for size in sizes:
+                        self.assertIsNone(counter.feed(raw[pos:pos + size]))
+                        pos += size
+                    self.assertEqual((counter.count, counter.outcome), (len(ends), "stream_ended"))
+        counter = faultproxy.ContentEvents(50)
+        counter.feed(sse_response(self.stream()[:3])[0][:-5])       # cut short, no [DONE]
+        self.assertIsNone(counter.outcome)
+
     def test_non_200_and_unparseable_streams_never_cut(self):
         raw, _, _ = sse_response(self.stream(), status=503)
         self.assertIsNone(self.cut_at(raw, 0, [len(raw)]))
