@@ -29,9 +29,12 @@ Sits between the client and an inference server and injects:
     rule_fired records the decision. For reset/stall rules exactly one outcome follows:
     conn_reset_by_rule or conn_stalled_by_rule when the cut was applied to a client that
     was still connected, or rule_not_applied with the reason (stream_ended: fewer than n
-    content events, not_200, unparseable, client_gone, connection_reset or
-    upstream_failed). The reset follows the n-th event as soon as the client has
-    acknowledged it, with no pause.
+    content events, not_200, unparseable, client_gone, upstream_failed, outage_reset,
+    proxy_stopped or cancelled). The cut follows the n-th event as soon as the client
+    has acknowledged it, with no pause; its event records whether that delivery was
+    "acknowledged", "unconfirmed" (not within 0.2 s, so the client may not have the
+    last event) or "unknown" (no acknowledgement information on this platform), and
+    flush_wait_s, the time the cut waited for it.
 
 Every connection is tagged before any fault decision: the proxy reads the request
 head (at most 1 s and 64 KiB), takes X-Attempt-ID and X-Fault-Key from it and then
@@ -78,9 +81,10 @@ from mafb.inference import clock, ids
 LOG_FIELDS = ["epoch_s", "elapsed_s", "event", "conn", "detail",
               "event_id", "attempt_id", "fault_key", "rule_id", "tag_source"]
 # tag_source of a connection event: where its attempt_id/fault_key come from.
-#   header       the request head was complete and carried the tags
-#   absent       the request head was complete and had no X-Attempt-ID (untagged client)
-#   partial      the head was not complete yet; tags come from its complete header lines
+#   header       the request head was complete and carried at least one of the tags
+#   absent       the request head was complete and carried neither (untagged client)
+#   partial      the head was not complete yet; the tags shown come from its complete
+#                header lines, and either one may still be missing
 #   unavailable  no complete tag line had arrived (attribution is unknown, not absent)
 # Proxy-wide events (conn -1) leave it empty.
 OUTAGE_MODES = ("reset", "blackhole")
@@ -88,7 +92,7 @@ BLACKHOLE_ENDS = ("resume", "reset")
 
 HEAD_WAIT_S = 1.0             # how long the proxy waits for the request head
 MAX_HEAD = 65536              # request and response heads larger than this are not parsed
-FLUSH_WAIT_S = 0.2            # at most this long for the client to acknowledge bytes before a reset
+FLUSH_WAIT_S = 0.2            # longest wait for the client to acknowledge bytes before a cut
 _TAG_VALUE = re.compile(r"[^\x00-\x1f\x7f]{1,1024}")
 _FAULT_KEY = re.compile(r"(?P<task>[^/]+)/r(?P<rep>\d+)/(?P<role>[a-z_]+)(?P<retry>\d+)"
                         r"/a(?P<attempt>\d+)")
@@ -224,9 +228,10 @@ def parse_tags(head):
 def tag_state(head):
     """(attempt_id, fault_key, tag_source) for the request head read so far."""
     attempt_id, fault_key = parse_tags(head)
+    tagged = bool(attempt_id or fault_key)
     if b"\r\n\r\n" in head:
-        return attempt_id, fault_key, "header" if attempt_id else "absent"
-    return attempt_id, fault_key, "partial" if attempt_id else "unavailable"
+        return attempt_id, fault_key, "header" if tagged else "absent"
+    return attempt_id, fault_key, "partial" if tagged else "unavailable"
 
 
 async def read_head(reader, progress=None):
@@ -467,23 +472,38 @@ class Faults:
 
 
 # ------------------------------------------------------------------ proxy
+def _unacknowledged(sock):
+    """Bytes the peer has not acknowledged yet (Linux), or None where that is unknown."""
+    try:
+        return struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ,
+                                              b"\0\0\0\0"))[0]
+    except (NameError, AttributeError, OSError, ValueError):
+        return None
+
+
 async def flushed(writer):
-    """Wait (at most FLUSH_WAIT_S) until everything written to writer has been
-    acknowledged by the peer, so a reset that follows loses none of it."""
+    """Wait, at most FLUSH_WAIT_S, until everything written to writer has been
+    acknowledged by the peer, so a reset that follows loses none of it.
+
+    Returns {"delivery": ..., "flush_wait_s": ...} for the outcome event, where
+    delivery is "acknowledged" (confirmed), "unconfirmed" (the wait ran out or the
+    connection closed first, so the client may not have the last event), or "unknown"
+    (handed to the kernel, but this platform cannot tell whether it was acknowledged)."""
     transport = writer.transport
     sock = writer.get_extra_info("socket")
-    end = time.monotonic() + FLUSH_WAIT_S
-    while time.monotonic() < end and not transport.is_closing():
-        unsent = transport.get_write_buffer_size()
-        if not unsent and sock is not None:
-            try:                                  # Linux: bytes not yet acknowledged
-                unsent = struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ,
-                                                        b"\0\0\0\0"))[0]
-            except (NameError, OSError, ValueError):
-                unsent = 0                        # elsewhere: the kernel has the bytes
-        if not unsent:
-            return
+    start = time.monotonic()
+    delivery = "unconfirmed"
+    while time.monotonic() - start < FLUSH_WAIT_S and not transport.is_closing():
+        if not transport.get_write_buffer_size():
+            pending = _unacknowledged(sock) if sock is not None else None
+            if pending is None:
+                delivery = "unknown"
+                break
+            if pending == 0:
+                delivery = "acknowledged"
+                break
         await asyncio.sleep(0.0005)
+    return {"delivery": delivery, "flush_wait_s": round(time.monotonic() - start, 6)}
 
 
 def hard_reset(writer):
@@ -515,6 +535,7 @@ class Conn:
         self.admitted = False                    # past the outage checks and rules
         self.forwarded = False
         self.killed = False
+        self.kill_reason = "connection_reset"    # outage_reset / proxy_stopped when known
 
 
 _CUT = object()
@@ -640,7 +661,7 @@ class Proxy:
                 conn.cut_done = True
                 # What the response showed comes first: a client that closes right after
                 # [DONE] is not a reason the rule was skipped.
-                reason = ("connection_reset" if conn.killed else
+                reason = (conn.kill_reason if conn.killed else
                           counter.outcome or
                           ("client_gone" if conn.client_gone.is_set() else "stream_ended"))
                 self.event("rule_not_applied", conn.cid, json.dumps(
@@ -655,22 +676,33 @@ class Proxy:
 
         No artificial pause: the reset follows as soon as the client has acknowledged the
         forwarded bytes (a reset discards unsent ones; acknowledged ones stay readable).
-        If the client has already gone, the rule is logged as not applied."""
+        The outcome event says whether that delivery was confirmed and how long the
+        wait took. If the client has already gone, the rule is logged as not applied.
+        Exactly one outcome is logged, also if the proxy cancels this while waiting."""
+        count = conn.counter.count
+        try:
+            flush = await flushed(conn.cwriter)
+        except asyncio.CancelledError:
+            if not conn.cut_done:
+                conn.cut_done = True
+                self.event("rule_not_applied", conn.cid, json.dumps(
+                    {"reason": conn.kill_reason if conn.killed else "cancelled",
+                     "content_events": count}))
+            raise
         conn.cut_done = True
-        await flushed(conn.cwriter)
         if conn.client_gone.is_set() or conn.cwriter.transport.is_closing():
             self.event("rule_not_applied", conn.cid, json.dumps(
-                {"reason": "client_gone", "content_events": conn.counter.count}))
+                {"reason": "client_gone", "content_events": count, **flush}))
             return
         if conn.cut_action == "reset":
             self.event("conn_reset_by_rule", conn.cid,
-                       json.dumps({"content_events": conn.counter.count}))
+                       json.dumps({"content_events": count, **flush}))
             conn.killed = True
             hard_reset(conn.cwriter)
             hard_reset(conn.swriter)
         else:
             self.event("conn_stalled_by_rule", conn.cid,
-                       json.dumps({"content_events": conn.counter.count}))
+                       json.dumps({"content_events": count, **flush}))
             await conn.client_gone.wait()         # silent until the client gives up
 
     async def wait_gate(self, conn, creader):
@@ -729,7 +761,7 @@ class Proxy:
             if conn.counter is not None and not conn.cut_done:   # pumps never ran
                 conn.cut_done = True
                 reason = conn.not_applied_reason or (
-                    "connection_reset" if conn.killed else "client_gone")
+                    conn.kill_reason if conn.killed else "client_gone")
                 self.event("rule_not_applied", cid, json.dumps(
                     {"reason": reason, "content_events": conn.counter.count}))
             if not cwriter.transport.is_closing():
@@ -800,7 +832,7 @@ class Proxy:
         for cid, conn in list(self.conns.items()):
             if conn.killed:
                 continue
-            conn.killed = True
+            conn.killed, conn.kill_reason = True, "outage_reset"
             for t in conn.tasks:
                 t.cancel()
             hard_reset(conn.cwriter)
@@ -857,7 +889,7 @@ class Proxy:
             # Held, stalled or blackholed connections never end by themselves, and the
             # server would wait for them (Python 3.12+), so reset what is left.
             for cid, conn in list(self.conns.items()):
-                conn.killed = True
+                conn.killed, conn.kill_reason = True, "proxy_stopped"
                 for t in conn.tasks:
                     t.cancel()
                 hard_reset(conn.cwriter)

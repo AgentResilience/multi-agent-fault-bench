@@ -403,6 +403,17 @@ class TestTagging(ProxyTest):
         self.assertEqual(got, [("", "", "unavailable"),
                                ("run/t1/r0/worker0/a0", "t1/r0/worker0/a0", "partial")])
 
+    def test_a_fault_key_alone_is_partial_or_header(self):
+        self.assertEqual(faultproxy.tag_state(b"POST / HTTP/1.1\r\nX-Fault-Key: t1/r0/worker0/a0"
+                                              b"\r\nX-Attempt-ID: run/t1/r0/wor"),
+                         ("", "t1/r0/worker0/a0", "partial"))
+        self.assertEqual(faultproxy.tag_state(b"POST / HTTP/1.1\r\nX-Fault-Key: k\r\n\r\n"),
+                         ("", "k", "header"))
+        self.assertEqual(faultproxy.tag_state(b"POST / HTTP/1.1\r\nHost: x\r\n"),
+                         ("", "", "unavailable"))
+        self.assertEqual(faultproxy.tag_state(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n"),
+                         ("", "", "absent"))
+
     def test_untagged_client_is_marked_absent(self):
         with RunningProxy(self.server.port) as proxy:
             with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
@@ -475,6 +486,7 @@ class TestRuleActions(ProxyTest):
         self.fired(proxy, a)
         reset, = proxy.named("conn_reset_by_rule")
         self.assertEqual(reset["attempt_id"], a.attempt_id)
+        self.assertEqual(json.loads(reset["detail"])["delivery"], "acknowledged")
         self.assertEqual(a.status, "transport_error")
         self.assertIn(a.error_kind, ("conn_reset", "stream_cut"))
         self.assertEqual((a.content, a.n_chunks), ("one two ", 2))
@@ -531,29 +543,52 @@ class TestRuleActions(ProxyTest):
         self.assertEqual(proxy.named("conn_reset_by_rule"), [])
         self.assertEqual(self.not_applied(proxy, a)["reason"], "client_gone")
 
-    def test_cut_is_not_claimed_for_a_client_that_already_left(self):
-        # The moment of the cut itself: the client is gone, so no reset is logged.
+    def cut_scenario(self, *, client_gone=False, peer_reads=True, cancel_after=None,
+                     action="reset"):
+        """proxy.cut() on a real connection; returns the events it logged after start.
+
+        peer_reads=False: the peer never reads and 16 MB are queued, so the bytes cannot
+        be acknowledged. cancel_after: cancel cut() after this many seconds."""
         async def scenario(proxy):
             proxy.gate = asyncio.Event()
             proxy.gate.set()
-            served = asyncio.Event()
+            served, stop = asyncio.Event(), asyncio.Event()
 
-            async def close_at_once(r, w):
-                w.close()
-                await w.wait_closed()
-                served.set()
+            async def peer(r, w):
+                try:
+                    if peer_reads:
+                        while await r.read(65536):
+                            pass
+                    else:
+                        await stop.wait()
+                    w.close()
+                    await w.wait_closed()
+                except (ConnectionError, OSError):
+                    pass
+                finally:
+                    served.set()
 
-            server = await asyncio.start_server(close_at_once, "127.0.0.1", 0)
+            server = await asyncio.start_server(peer, "127.0.0.1", 0)
             reader, writer = await asyncio.open_connection(
                 "127.0.0.1", server.sockets[0].getsockname()[1])
+            writer.write(b"x" * (16 << 20 if not peer_reads else 1000))
             conn = faultproxy.Conn(7, writer)
-            conn.counter, conn.cut_action = faultproxy.ContentEvents(2), "reset"
-            conn.client_gone.set()
+            conn.counter, conn.cut_action = faultproxy.ContentEvents(2), action
+            conn.counter.count = 2
+            if client_gone:
+                conn.client_gone.set()
             proxy.tags[7] = ("run/t1/r0/checker0/a0", "t1/r0/checker0/a0", "header")
-            await proxy.cut(conn)
-            await served.wait()                     # the server side is closed too
-            writer.close()
-            await writer.wait_closed()
+            task = asyncio.create_task(proxy.cut(conn))
+            if action == "stall" and cancel_after is None:
+                await asyncio.sleep(0.3)
+                conn.client_gone.set()
+            if cancel_after is not None:
+                await asyncio.sleep(cancel_after)
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            stop.set()
+            faultproxy.hard_reset(writer)
+            await served.wait()
             server.close()
             await server.wait_closed()
 
@@ -564,19 +599,51 @@ class TestRuleActions(ProxyTest):
             asyncio.run(scenario(proxy))
             proxy.log_file.close()
             with open(log, newline="") as f:
-                events = list(csv.DictReader(f))
-        self.assertEqual([e["event"] for e in events], ["proxy_start", "rule_not_applied"])
-        self.assertEqual(json.loads(events[1]["detail"])["reason"], "client_gone")
-        self.assertEqual(events[1]["attempt_id"], "run/t1/r0/checker0/a0")
+                events = list(csv.DictReader(f))[1:]          # after proxy_start
+        for e in events:
+            self.assertEqual(e["attempt_id"], "run/t1/r0/checker0/a0")
+        return [(e["event"], json.loads(e["detail"])) for e in events]
 
-    def test_rule_not_applied_when_the_server_is_down(self):
-        from fake_openai_server import closed_port
-        with RunningProxy(closed_port(), self.rule("reset_after_events", n=2)) as proxy:
+    def test_cut_is_not_claimed_for_a_client_that_already_left(self):
+        (event, detail), = self.cut_scenario(client_gone=True)
+        self.assertEqual((event, detail["reason"], detail["delivery"]),
+                         ("rule_not_applied", "client_gone", "acknowledged"))
+
+    def test_unconfirmed_delivery_is_reported_not_assumed(self):
+        # The client does not acknowledge the forwarded bytes in time: the cut still
+        # happens, but its event says the last event may not have arrived, and how long
+        # the cut waited.
+        for action, kind in (("reset", "conn_reset_by_rule"),
+                             ("stall", "conn_stalled_by_rule")):
+            with self.subTest(action=action):
+                (event, detail), = self.cut_scenario(peer_reads=False, action=action)
+                self.assertEqual((event, detail["delivery"]), (kind, "unconfirmed"))
+                self.assertGreaterEqual(detail["flush_wait_s"], faultproxy.FLUSH_WAIT_S)
+
+    def test_cancelled_while_waiting_still_has_one_outcome(self):
+        outcomes = self.cut_scenario(peer_reads=False, cancel_after=0.05)
+        self.assertEqual(outcomes, [("rule_not_applied", {"reason": "cancelled",
+                                                          "content_events": 2})])
+
+    def test_rule_not_applied_says_what_cut_the_connection(self):
+        # A wall-clock reset outage cuts the stream before the rule's 50th event.
+        self.server.scripts["*"] = {"chunks": [f"w{i} " for i in range(10)], "gap": 0.1}
+        cfg = {**self.rule("reset_after_events", n=50),
+               "outages": [{"start_s": 0.4, "duration_s": 0.5}], "outage_mode": "reset"}
+        with RunningProxy(self.server.port, cfg) as proxy:
             a, = self.complete(proxy).attempts
         self.assertEqual(a.status, "transport_error")
-        self.assertEqual([e["event"] for e in proxy.events() if e["conn"] != "-1"],
-                         ["rule_fired", "upstream_connect_failed", "rule_not_applied"])
-        self.assertEqual(self.not_applied(proxy, a)["reason"], "upstream_failed")
+        self.assertEqual(self.not_applied(proxy, a)["reason"], "outage_reset")
+        # The proxy stops while a stream with a pending rule is still running.
+        self.server.scripts["*"] = {"chunks": [f"w{i} " for i in range(30)], "gap": 0.1}
+        proxy = RunningProxy(self.server.port, self.rule("reset_after_events", n=50))
+        with proxy:
+            done = threading.Thread(target=lambda: self.complete(proxy), daemon=True)
+            done.start()
+            time.sleep(0.4)
+        done.join(5)
+        row, = proxy.named("rule_not_applied")
+        self.assertEqual(json.loads(row["detail"])["reason"], "proxy_stopped")
 
     def test_rule_not_applied_to_an_error_response(self):
         self.server.scripts["*"] = {"status": 503}
