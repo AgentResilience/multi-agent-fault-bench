@@ -66,7 +66,7 @@ def main():
             log = os.path.join(out, f"{cond}_{stamp}_proxy-{name}.csv")
             cmd = [sys.executable, os.path.join(HERE, "faultproxy.py"),
                    "--listen", f"127.0.0.1:{ep['proxy_port']}", "--target", ep["target"],
-                   "--log", log, "--seed", str(exp.get("seed", 0))]
+                   "--log", log, "--seed", str(exp.get("seed", 0)), "--name", name]
             if faults.get(name):
                 cmd += ["--config", faults[name]]
             proxy_logs[name] = log
