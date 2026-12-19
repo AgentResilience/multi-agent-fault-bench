@@ -6,7 +6,12 @@ time sync, waking from sleep, NTP) must then leave the records consistent: attem
 their step, in order, no overlap.
 """
 
+import contextlib
+import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -153,6 +158,76 @@ class TestRunnerUsesTheAnchor(unittest.TestCase):
                 workflow, attempts = self.run_workflow(lambda: real() + jump)
                 grade = grade_workflow(workflow, "ref\n#### 18")
                 self.assertEqual(validate_run_records(attempts, [workflow], [grade]), [])
+
+
+REPO = Path(__file__).resolve().parent.parent
+CHILD = ("import json, time; from mafb.inference import clock; p = time.perf_counter(); "
+         "print(json.dumps([clock.WALL_ANCHOR, clock.PERF_ANCHOR, clock.SHARED, p, "
+         "clock.to_epoch(p)]))")
+
+
+def child(anchor=None, code=CHILD):
+    env = {k: v for k, v in os.environ.items() if k != clock.ENV}
+    if anchor is not None:
+        env[clock.ENV] = anchor
+    return subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+class TestSharedAnchor(unittest.TestCase):
+    """Several processes of a run on one timeline (MAFB_CLOCK_ANCHOR)."""
+
+    def test_a_child_with_the_exported_anchor_is_on_our_timeline(self):
+        before = time.perf_counter()
+        out = child(clock.anchor_string())
+        after = time.perf_counter()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        wall, perf_anchor, shared, p, epoch = json.loads(out.stdout)
+        self.assertEqual((wall, perf_anchor, shared),
+                         (clock.WALL_ANCHOR, clock.PERF_ANCHOR, True))
+        # perf_counter is one system-wide clock: the child's reading lies between ours.
+        self.assertTrue(before < p < after)
+        self.assertEqual(epoch, clock.to_epoch(p))
+
+    def test_without_it_a_child_takes_its_own(self):
+        out = child()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(json.loads(out.stdout)[2])
+
+    def test_an_anchor_from_elsewhere_is_refused(self):
+        wall, perf_anchor = clock.WALL_ANCHOR, clock.PERF_ANCHOR
+        for bad in ("abc", "1:2:3", "nan:1", f"{wall}:{time.perf_counter() + 3600}",
+                    f"{wall - 7200}:{perf_anchor}"):
+            with self.subTest(anchor=bad):
+                out = child(bad)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn(clock.ENV, out.stderr)
+
+    def test_export_command(self):
+        out = subprocess.run([sys.executable, "-m", "mafb.clock_anchor"], cwd=REPO,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        name, _, value = out.stdout.strip().removeprefix("export ").partition("=")
+        self.assertEqual(name, clock.ENV)
+        self.assertEqual(child(value).returncode, 0)          # a valid anchor
+        self.assertEqual(out.stderr, "")
+
+    def test_run_all_passes_its_anchor_on(self):
+        import run_all
+        with TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "experiments.json"
+            cfg.write_text(json.dumps({
+                "results_dir": str(Path(tmp) / "results"),
+                "endpoints": {"edge": {"target": "127.0.0.1:1", "proxy_port": 1}},
+                "experiments": [{"condition": "c", "strategy": "single", "via": "edge"}]}))
+            with mock.patch("subprocess.Popen") as popen, \
+                    mock.patch("subprocess.call", return_value=0) as call, \
+                    mock.patch.object(run_all, "wait_port", return_value=True), \
+                    mock.patch("sys.argv", ["run_all.py", "--config", str(cfg)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                run_all.main()
+        for kwargs in (popen.call_args.kwargs, call.call_args.kwargs):
+            self.assertEqual(kwargs["env"][clock.ENV], clock.anchor_string())
 
 
 if __name__ == "__main__":

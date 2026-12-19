@@ -557,7 +557,8 @@ class Proxy:
         self.log = csv.writer(self.log_file)
         self.log.writerow(LOG_FIELDS)
         self.event("proxy_start", -1, json.dumps({"target": f"{target[0]}:{target[1]}",
-                                                  "name": name, "seed": faults.seed}))
+                                                  "name": name, "seed": faults.seed,
+                                                  "clock_anchor": clock.anchor_string()}))
 
     def event(self, name, conn, detail="", rule_id=""):
         self.seq += 1

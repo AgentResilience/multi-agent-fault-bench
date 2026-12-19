@@ -20,6 +20,8 @@ import sys
 import time
 from datetime import datetime, timezone
 
+from mafb.inference import clock
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = "/v1/chat/completions"
 
@@ -43,7 +45,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    cfg = json.load(open(args.config))
+    # One clock anchor for every process of the run (mafb/inference/clock.py).
+    env = {**os.environ, clock.ENV: clock.anchor_string()}
+    with open(args.config) as f:
+        cfg = json.load(f)
     out = cfg.get("results_dir", "results")
     os.makedirs(out, exist_ok=True)
     endpoints = cfg["endpoints"]           # name -> {"target": "host:port", "proxy_port": n}
@@ -99,13 +104,13 @@ def main():
         if args.dry_run:
             continue
 
-        procs = [subprocess.Popen(c) for c in proxies]
+        procs = [subprocess.Popen(c, env=env) for c in proxies]
         try:
             for name in used:
                 if not wait_port("127.0.0.1", endpoints[name]["proxy_port"]):
                     raise SystemExit(f"proxy for {name} did not start")
             before = set(glob.glob(os.path.join(out, f"{cond}_*_requests.csv")))
-            rc = subprocess.call(bench)
+            rc = subprocess.call(bench, env=env)
             after = set(glob.glob(os.path.join(out, f"{cond}_*_requests.csv")))
         finally:
             for p in procs:
