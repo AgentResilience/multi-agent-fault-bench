@@ -39,7 +39,10 @@ Sits between the client and an inference server and injects:
 Every connection is tagged before any fault decision: the proxy reads the request
 head (at most 1 s and 64 KiB), takes X-Attempt-ID and X-Fault-Key from it and then
 forwards it unchanged. Every event row carries event_id, attempt_id and fault_key, so
-analysis joins faults to attempts by attempt ID rather than by time. This relies on one
+analysis joins faults to attempts by attempt ID rather than by time. request_forwarded
+marks the first request bytes sent upstream and request_complete the whole request
+(head plus Content-Length body); conn_end is the last event of every connection and
+summarises how much of the request went up (complete / partial / none / unknown). This relies on one
 attempt per connection, which the client guarantees with "Connection: close"; further
 requests on a kept-alive connection would share the first one's tags and rule decision.
 A client that gives up while held or frozen in a blackhole window never has (the rest
@@ -532,6 +535,7 @@ class Conn:
         self.cut_done = False
         self.not_applied_reason = None
         self.up_bytes = 0                        # request bytes forwarded upstream
+        self.request = {}                        # request size tracking (track_request)
         self.admitted = False                    # past the outage checks and rules
         self.forwarded = False
         self.killed = False
@@ -557,7 +561,8 @@ class Proxy:
         self.log = csv.writer(self.log_file)
         self.log.writerow(LOG_FIELDS)
         self.event("proxy_start", -1, json.dumps({"target": f"{target[0]}:{target[1]}",
-                                                  "name": name, "seed": faults.seed}))
+                                                  "name": name, "seed": faults.seed,
+                                                  "clock_anchor": clock.anchor_string()}))
 
     def event(self, name, conn, detail="", rule_id=""):
         self.seq += 1
@@ -647,6 +652,8 @@ class Proxy:
                 if up and not conn.forwarded:
                     conn.forwarded = True
                     self.event("request_forwarded", conn.cid)
+                if up:
+                    self.track_request(conn, data)
 
         rtask = asyncio.create_task(read_side())
         try:
@@ -670,6 +677,37 @@ class Proxy:
                 writer.close()
             except Exception:
                 pass
+
+    def track_request(self, conn, data):
+        """Log request_complete once the whole request (head + Content-Length body) has
+        gone upstream; request_forwarded alone only says that its first bytes did."""
+        if conn.request.get("total") is None and not conn.request.get("unknown"):
+            head = conn.request.setdefault("head", bytearray())
+            head += data[:MAX_HEAD + 4 - len(head)]
+            end = head.find(b"\r\n\r\n")
+            if end < 0:
+                if len(head) > MAX_HEAD:
+                    conn.request["unknown"] = "head too large"
+                return
+            length = 0
+            for line in bytes(head[:end]).split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                name = name.strip().lower()
+                if name == b"transfer-encoding":
+                    conn.request["unknown"] = "chunked request body"
+                    return
+                if name == b"content-length":
+                    try:
+                        length = int(value.strip())
+                    except ValueError:
+                        conn.request["unknown"] = "bad Content-Length"
+                        return
+            conn.request["total"] = end + 4 + length
+            del conn.request["head"]
+        total = conn.request.get("total")
+        if total is not None and not conn.request.get("complete") and conn.up_bytes >= total:
+            conn.request["complete"] = True
+            self.event("request_complete", conn.cid, json.dumps({"bytes": total}))
 
     async def cut(self, conn):
         """Apply a reset/stall rule once the n-th content event has been forwarded.
@@ -766,6 +804,16 @@ class Proxy:
                     {"reason": reason, "content_events": conn.counter.count}))
             if not cwriter.transport.is_closing():
                 cwriter.close()                   # every path ends with the client closed
+            # The last event of every connection: its presence tells the join that the
+            # connection's evidence is complete (not cut off by a truncated log).
+            total = conn.request.get("total")
+            self.event("conn_end", cid, json.dumps({
+                "request_bytes_forwarded": conn.up_bytes,
+                "request_bytes": total,
+                "request": ("complete" if conn.request.get("complete") else
+                            "unknown" if conn.request.get("unknown") or (
+                                total is None and conn.up_bytes) else
+                            "partial" if conn.up_bytes else "none")}))
             self.conns.pop(cid, None)
             self.tags.pop(cid, None)
 
