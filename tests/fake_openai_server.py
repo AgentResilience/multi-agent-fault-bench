@@ -61,7 +61,14 @@ class FakeOpenAIServer:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length) or b"{}")
+                try:
+                    raw = self.rfile.read(length)
+                except ConnectionError:       # reset mid-request, as fault tests do
+                    raw = b""
+                if len(raw) < length:         # cut off: an incomplete request is not one
+                    self.close_connection = True
+                    return
+                body = json.loads(raw or b"{}")
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 with server._lock:
                     server.requests.append((headers, body))

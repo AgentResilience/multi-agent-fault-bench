@@ -25,8 +25,7 @@ import argparse
 import json
 import os
 
-from mafb.faults import (JoinError, clock_check, read_events, unattributed_fault_events,
-                         write_attempt_faults)
+from mafb.faults import JoinError, write_attempt_faults
 
 
 def outages_from(log_path):
@@ -128,38 +127,22 @@ def join_run(ap, args):
         if endpoint in process:
             ap.error(f"two --process-log entries for {endpoint}")
         process[endpoint] = path
-    notes = []
+    notes, report = [], {}
     try:
         rows = write_attempt_faults(args.join, args.proxy_log, process, force=args.force,
-                                    notes=notes)
+                                    notes=notes, report=report)
     except (JoinError, OSError, ValueError, KeyError) as e:
-        raise SystemExit(f"join failed: {e}")
+        raise SystemExit(f"join failed, nothing was written: {e}")
     for note in notes:
         print(f"note: {note}")
     exposed = sum(r["fault_exposed"] is True for r in rows)
     unknown = sum(r["fault_exposed"] is None for r in rows)
     held_back = sum(r["reached_server"] is False for r in rows)
-    print(f"{len(rows)} attempts: {exposed} exposed to a fault, {unknown} without proxy "
-          f"evidence, {held_back} never reached the server")
-    proxy_logs = [read_events(p, []) for p in args.proxy_log]
-    lost = unattributed_fault_events(proxy_logs)
-    if lost:
-        print(f"warning: {lost} fault events hit connections whose attempt is unknown "
-              "(cut before any tag line arrived)")
-    if process:
-        with open(os.path.join(args.join, "attempts.jsonl"), encoding="utf-8") as f:
-            attempts = [json.loads(line) for line in f if line.strip()]
-        check = clock_check(attempts, proxy_logs,
-                            [read_events(p, []) for p in process.values()])
-        gap, skew = check["anchor_gap_s"], check["proxy_skew_s"]
-        if gap is None or gap > 0.001:
-            print("warning: the proxy and process-stop logs do not share one clock anchor"
-                  + (f" (they differ by {gap:.3f} s)" if gap is not None else "")
-                  + "; process-stop windows may be shifted. Export MAFB_CLOCK_ANCHOR "
-                  "before starting the run (python -m mafb.clock_anchor).")
-        if skew is not None and skew > 0.05:
-            print(f"warning: proxy times fall up to {skew:.3f} s outside their attempts; "
-                  "the client may not share the run's clock anchor.")
+    print(f"{len(rows)} attempts: {exposed} exposed to a fault, {unknown} with incomplete "
+          f"evidence, {held_back} whose request did not fully reach the server")
+    if report.get("unattributed"):
+        print(f"warning: {report['unattributed']} fault events hit connections whose attempt "
+              "could not be identified")
     print(f"Saved {os.path.join(args.join, 'attempt_faults.jsonl')}")
 
 

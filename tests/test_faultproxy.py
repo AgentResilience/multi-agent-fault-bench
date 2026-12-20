@@ -350,7 +350,12 @@ class TestTagging(ProxyTest):
         self.assertEqual(a.status, "ok")
         conn = [e for e in events if e["conn"] != "-1"]
         self.assertEqual([e["event"] for e in conn],
-                         ["conn_open", "request_forwarded", "conn_close"])
+                         ["conn_open", "request_forwarded", "request_complete", "conn_close",
+                          "conn_end"])
+        size = len(self.server.requests[0][1]) and json.loads(conn[2]["detail"])["bytes"]
+        self.assertEqual(json.loads(conn[-1]["detail"]),
+                         {"request_bytes_forwarded": size, "request_bytes": size,
+                          "request": "complete"})
         for e in conn:
             self.assertEqual((e["attempt_id"], e["fault_key"], e["tag_source"]),
                              (a.attempt_id, a.fault_key, "header"))
@@ -645,6 +650,17 @@ class TestRuleActions(ProxyTest):
         row, = proxy.named("rule_not_applied")
         self.assertEqual(json.loads(row["detail"])["reason"], "proxy_stopped")
 
+    def test_rule_not_applied_when_the_server_is_down(self):
+        from fake_openai_server import closed_port
+        with RunningProxy(closed_port(), self.rule("reset_after_events", n=2)) as proxy:
+            a, = self.complete(proxy).attempts
+        self.assertEqual(a.status, "transport_error")
+        self.assertEqual([e["event"] for e in proxy.events() if e["conn"] != "-1"],
+                         ["rule_fired", "upstream_connect_failed", "rule_not_applied",
+                          "conn_end"])
+        self.assertEqual(self.not_applied(proxy, a)["reason"], "upstream_failed")
+        self.assertEqual(json.loads(proxy.named("conn_end")[0]["detail"])["request"], "none")
+
     def test_rule_not_applied_to_an_error_response(self):
         self.server.scripts["*"] = {"status": 503}
         with RunningProxy(self.server.port, self.rule("stall_after_events", n=0)) as proxy:
@@ -772,6 +788,41 @@ class TestWallClockOutages(ProxyTest):
         self.assertEqual(len(proxy.named("request_dropped_client_left")), 1)
         self.assertEqual(proxy.named("request_forwarded"), [])
         self.assertEqual(self.server.requests, [])
+
+    def test_partly_forwarded_request_is_not_complete(self):
+        # Bandwidth-limited upload cut by a reset window: the first bytes went up, the
+        # rest did not, so there is request_forwarded but no request_complete.
+        cfg = self.outage("reset", start=0.5, duration=0.3, bandwidth_kbps=200)
+        with RunningProxy(self.server.port, cfg) as proxy:
+            body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "x" * 30000}],
+                               "stream": True}).encode()
+            head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                    f"Content-Length: {len(body)}\r\nX-Attempt-ID: run/t1/r0/worker0/a0\r\n"
+                    "X-Fault-Key: t1/r0/worker0/a0\r\n\r\n").encode()
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
+                s.sendall(head)
+                try:
+                    for k in range(0, len(body), 2000):      # an upload in small pieces
+                        s.sendall(body[k:k + 2000])
+                        time.sleep(0.05)
+                    read_all(s)
+                except OSError:                              # reset by the outage
+                    pass
+        self.assertEqual(len(proxy.named("request_forwarded")), 1)
+        self.assertEqual(proxy.named("request_complete"), [])
+        end = json.loads(proxy.named("conn_end")[0]["detail"])
+        self.assertEqual(end["request"], "partial")
+        self.assertLess(end["request_bytes_forwarded"], end["request_bytes"])
+
+    def test_chunked_request_length_is_unknown(self):
+        with RunningProxy(self.server.port) as proxy:
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
+                s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                          b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                          b"2\r\n{}\r\n0\r\n\r\n")
+                read_all(s)
+        self.assertEqual(proxy.named("request_complete"), [])
+        self.assertEqual(json.loads(proxy.named("conn_end")[0]["detail"])["request"], "unknown")
 
     def test_body_sent_while_held_is_forwarded(self):
         # A request whose body arrives during the window reaches the server whole.

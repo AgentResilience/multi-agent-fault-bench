@@ -6,25 +6,29 @@ A stopped server also loses its loaded model, so recovery includes reloading it.
 stop is logged with the same columns as faultproxy.py:
 
   process_stop    the stop command is issued (start of the outage window)
-  process_start   the start command is issued
-  server_ready    the API answers again (--url)
+  process_start   the start command was launched (not yet a recovery)
+  server_ready    the API answers again at --url: the verified recovery
   model_loaded    the model is loaded again (--model; polled passively through /api/ps,
                   so the load is triggered by real client traffic, not by this script)
+  and on failure: process_stop_failed, process_start_failed, server_not_ready
 
 analyze_faults.py --join treats each process_stop -> model_loaded window (or ->
-server_ready / process_start when those are the last recorded) as exposure for attempts
-on --endpoint that overlap it. The join compares times, so run this script on the
-client's machine, from a shell where the run's clock anchor is exported
-(eval "$(python -m mafb.clock_anchor)" before starting anything), so a wall-clock jump
-between process starts cannot shift the windows; the join warns when anchors differ.
+server_ready) as exposure for attempts on --endpoint that overlap it; without a
+verified recovery the window stays open. The join compares times, so run this script
+on the client's machine, from a shell where the run's clock anchor is exported
+(eval "$(python -m mafb.clock_anchor)" before starting anything); the join refuses
+logs whose anchors differ.
 
 Before stopping anything it checks that both commands exist (and that sudo -n works if
 used), that --url answers and that --model is installed there, so it never stops a
 server it cannot start again; --dry-run runs the same checks. If interrupted (Ctrl-C,
 SIGTERM) while the server is stopped, it starts it again before exiting. If the stop
 command fails or times out, no outage is recorded (process_stop_failed) and the script
-ends; if the start command cannot be launched, it logs process_start_failed and says
-loudly that the server is stopped.
+ends. If the start command cannot be launched or exits with an error, or the server
+does not answer within --ready-timeout-s, it logs process_start_failed or
+server_not_ready, says loudly that the server is down and exits with an error: only
+server_ready counts as recovery. Exit codes: 0 done, 1 failed, 2 refused to start,
+130 interrupted (after restarting the server).
 
 Methods:
   systemctl   sudo -n systemctl stop|start ollama        (Linux; needs passwordless sudo)
@@ -205,10 +209,12 @@ def run(args, log):
                                       timeout=STOP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 # Whether the server stopped is unknown: record no outage, start it (a
-                # second start of a running server does nothing) and end the run.
+                # second start of a running server does nothing), check it answers and
+                # end the run.
                 log.event("process_stop_failed", k=k, reason=f"timeout after {STOP_TIMEOUT_S} s")
-                start_or_fail(start_cmd, log, k, reason="recovery after a stop timeout")
                 stopped = False
+                restart(start_cmd, log, k, args.url, args.ready_timeout_s,
+                        reason="recovery after a stop timeout")
                 raise SystemExit(f"stop command did not finish within {STOP_TIMEOUT_S} s")
             if done.returncode != 0:
                 stopped = False                   # nothing was stopped, so nothing to restart
@@ -218,26 +224,19 @@ def run(args, log):
             remaining = begun + args.down_s - clock.perf()
             if remaining > 0:
                 time.sleep(remaining)
-            stopped = False                       # start_or_fail never returns otherwise
-            start_or_fail(start_cmd, log, k)
+            stopped = False                       # restart() never returns otherwise
+            restart(start_cmd, log, k, args.url, args.ready_timeout_s)
             next_stop = t0 + times[k + 1] if k + 1 < len(times) else None
-            if args.url:
-                until = min(next_stop or float("inf"), clock.perf() + READY_TIMEOUT_S)
-                if not wait_for(lambda: server_ready(args.url), until):
-                    log.event("server_not_ready", k=k)
-                    continue
-                log.event("server_ready", k=k)
-                if args.model:
-                    until = next_stop or clock.perf() + args.model_wait_s
-                    if wait_for(lambda: model_loaded(args.url, args.model), until):
-                        log.event("model_loaded", k=k, model=args.model)
+            if args.model:
+                until = next_stop or clock.perf() + args.model_wait_s
+                if wait_for(lambda: model_loaded(args.url, args.model), until):
+                    log.event("model_loaded", k=k, model=args.model)
     finally:
-        if stopped:                               # never leave the server down
-            try:
-                start_or_fail(start_cmd, log, -1, reason="script interrupted")
-            finally:
-                log.event("script_end")
-        else:
+        try:
+            if stopped:                           # never leave the server down
+                restart(start_cmd, log, -1, args.url, min(args.ready_timeout_s, 30),
+                        reason="script interrupted")
+        finally:
             log.event("script_end")
 
 
@@ -252,9 +251,14 @@ def start(cmd):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
 
 
-def start_or_fail(cmd, log, k, reason=None):
-    """Start the server and log process_start; if it cannot even be launched, log
-    process_start_failed and stop the script with a loud message."""
+def restart(cmd, log, k, url, timeout_s, reason=None):
+    """Start the server and verify the recovery: it must answer at url again.
+
+    Logs process_start (the command was launched), then server_ready (verified). If the
+    command cannot be launched or exits with an error before the server answers, logs
+    process_start_failed; if the server does not answer within timeout_s, logs
+    server_not_ready. Both end the script with a loud message and a non-zero exit code:
+    a launched command is not a recovered server."""
     extra = {"reason": reason} if reason else {}
     try:
         proc = start(cmd)
@@ -263,6 +267,20 @@ def start_or_fail(cmd, log, k, reason=None):
         raise SystemExit(f"THE SERVER IS STOPPED: the start command failed ({e}). "
                          "Start it by hand.") from None
     log.event("process_start", k=k, pid=proc.pid, **extra)
+    end = clock.perf() + timeout_s
+    while clock.perf() < end:
+        if server_ready(url):
+            log.event("server_ready", k=k, **extra)
+            return
+        rc = proc.poll()
+        if rc not in (None, 0):                   # 0: e.g. systemctl start, already done
+            log.event("process_start_failed", k=k, rc=rc, **extra)
+            raise SystemExit(f"THE SERVER IS STOPPED: the start command exited with {rc}. "
+                             "Start it by hand.")
+        time.sleep(POLL_S)
+    log.event("server_not_ready", k=k, waited_s=timeout_s, **extra)
+    raise SystemExit(f"THE SERVER DID NOT COME BACK within {timeout_s:g} s of the start "
+                     "command. Check it by hand.")
 
 
 def _interrupt(signum, frame):
@@ -281,7 +299,12 @@ def main(argv=None):
     ap.add_argument("--jitter-s", type=float, default=0.0,
                     help="seeded random shift of each stop, +/- this many seconds")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--url", help="server base URL, e.g. http://127.0.0.1:11434 (server_ready)")
+    ap.add_argument("--url", required=True,
+                    help="server base URL, e.g. http://127.0.0.1:11434; recovery is only "
+                    "counted once the server answers there again (server_ready)")
+    ap.add_argument("--ready-timeout-s", type=float, default=READY_TIMEOUT_S,
+                    help="how long a restarted server may take to answer before the script "
+                    "gives up with an error")
     ap.add_argument("--model", help="model to wait for in /api/ps (model_loaded); needs --url")
     ap.add_argument("--model-wait-s", type=float, default=600,
                     help="after the last stop, how long to wait for model_loaded")
@@ -295,8 +318,6 @@ def main(argv=None):
         ap.error("--method command needs --stop-cmd and --start-cmd")
     if args.method != "command" and (args.stop_cmd or args.start_cmd):
         ap.error("--stop-cmd/--start-cmd are only for --method command")
-    if args.model and not args.url:
-        ap.error("--model needs --url")
     log_dir = os.path.dirname(os.path.abspath(args.log))
     if not os.path.isdir(log_dir):
         ap.error(f"--log: folder {log_dir} does not exist")
@@ -322,7 +343,7 @@ def main(argv=None):
     try:
         run(args, log)
     except KeyboardInterrupt:
-        pass
+        return 130                                # interrupted; the server was restarted
     finally:
         log.close()
     return 0

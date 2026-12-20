@@ -32,22 +32,43 @@ def attempt(aid=AID, endpoint="edge_cpu", t_start=100.0, t_end=101.0):
             "t_start": t_start, "t_end": t_end}
 
 
+ANCHOR = "1000.0:0.0"          # a shared clock anchor, as MAFB_CLOCK_ANCHOR would give
+
+
 class Log:
     """Proxy-style event rows with unique IDs."""
 
-    def __init__(self, name="edge"):
+    def __init__(self, name="edge", anchor=ANCHOR):
         self.name, self.rows = name, []
+        if anchor is not None:
+            self.add("proxy_start", detail=json.dumps({"name": name, "clock_anchor": anchor}),
+                     t=90.0)
 
-    def add(self, event, aid="", detail="", rule_id="", t=100.5):
-        self.rows.append({"epoch_s": str(t), "event": event, "detail": detail,
+    def add(self, event, aid="", detail="", rule_id="", t=100.5, key=None):
+        self.rows.append({"epoch_s": str(t), "event": event, "detail": detail, "conn": "0",
                           "event_id": f"{self.name}:{len(self.rows) + 1}", "attempt_id": aid,
-                          "fault_key": aid.split("/", 1)[1] if aid else "", "rule_id": rule_id})
+                          "fault_key": (aid.split("/", 1)[1] if aid else "") if key is None
+                          else key, "rule_id": rule_id})
         return self.rows[-1]["event_id"]
 
+    def end(self, aid=AID, request="complete"):
+        """conn_end: the connection's record is complete."""
+        return self.add("conn_end", aid, json.dumps({"request": request}), t=100.9)
+
     def clean(self, aid=AID):
-        for e in ("conn_open", "request_forwarded", "conn_close"):
+        for e in ("conn_open", "request_forwarded", "request_complete", "conn_close"):
             self.add(e, aid)
+        self.end(aid)
         return self
+
+
+class StopLog(Log):
+    """process_stop.py-style rows."""
+
+    def __init__(self, endpoint="edge_cpu", anchor=ANCHOR):
+        super().__init__("stop", anchor=None)
+        self.add("script_start", detail=json.dumps({"endpoint": endpoint,
+                                                     "clock_anchor": anchor}), t=95.0)
 
 
 def fired(log, action, rule="r1", aid=AID, **param):
@@ -72,6 +93,29 @@ class TestJoin(unittest.TestCase):
         self.assertEqual((row["reached_server"], row["fault_exposed"]), (True, False))
         self.assertEqual(row["fault_event_ids"], [])
 
+    def test_reached_server_needs_the_complete_request(self):
+        # request_forwarded only says the first bytes went up.
+        for request, reached in (("partial", False), ("none", False), ("unknown", None)):
+            with self.subTest(request=request):
+                log = Log()
+                log.add("conn_open", AID)
+                log.add("request_forwarded", AID)
+                log.add("conn_reset_by_outage", AID)
+                log.end(request=request)
+                row = self.one(log.rows)
+                self.assertEqual((row["reached_server"], row["fault_exposed"]), (reached, True))
+
+    def test_truncated_evidence_stays_unknown(self):
+        # No conn_end: the log stopped before the connection's record was complete.
+        log = Log()
+        for e in ("conn_open", "request_forwarded"):
+            log.add(e, AID)
+        row = self.one(log.rows)
+        self.assertEqual((row["reached_server"], row["fault_exposed"]), (None, None))
+        # ...but evidence of a fault is still evidence.
+        log.add("conn_reset_by_outage", AID)
+        self.assertEqual(self.one(log.rows)["fault_exposed"], True)
+
     def test_immediate_rules(self):
         for action, param, reached in (("refuse", {}, False), ("blackhole", {}, False),
                                        ("delay_first_byte_ms", {"ms": 500}, True)):
@@ -80,113 +124,125 @@ class TestJoin(unittest.TestCase):
                 eid = fired(log, action, **param)
                 if reached:
                     log.clean()
+                else:
+                    log.end(request="none")
                 row = self.one(log.rows)
                 self.assertEqual((row["reached_server"], row["fault_exposed"]), (reached, True))
                 self.assertEqual((row["fault_event_ids"], row["fault_rule_ids"]), ([eid], ["r1"]))
 
-    def test_cut_rules_count_only_when_the_cut_happened(self):
+    def test_cut_rules_need_their_outcome(self):
         for action, cut in (("reset_after_events", "conn_reset_by_rule"),
                             ("stall_after_events", "conn_stalled_by_rule")):
             with self.subTest(action=action):
-                log = Log()
-                eid = fired(log, action, n=20)
-                log.clean()                           # short answer: never cut
-                skip = log.add("rule_not_applied", AID, '{"reason": "stream_ended"}')
-                row = self.one(log.rows)
-                self.assertEqual((row["fault_exposed"], row["fault_rule_ids"]), (False, ["r1"]))
-                self.assertEqual(row["fault_event_ids"], [eid, skip])
-                log.rows.pop()
-                cut_id = log.add(cut, AID)
-                row = self.one(log.rows)
-                self.assertTrue(row["fault_exposed"])
-                self.assertEqual(row["fault_event_ids"], [eid, cut_id])
+                fired_only = Log()
+                eid = fired(fired_only, action, n=20)
+                fired_only.clean()
+                row = self.one(fired_only.rows)               # outcome line missing
+                self.assertEqual((row["fault_exposed"], row["fault_rule_ids"]), (None, ["r1"]))
+                skipped = Log()
+                eid = fired(skipped, action, n=20)
+                skip = skipped.add("rule_not_applied", AID, '{"reason": "stream_ended"}')
+                skipped.clean()
+                row = self.one(skipped.rows)
+                self.assertEqual((row["fault_exposed"], row["fault_event_ids"]),
+                                 (False, [eid, skip]))
+                applied = Log()
+                eid = fired(applied, action, n=20)
+                cut_id = applied.add(cut, AID)
+                applied.clean()
+                row = self.one(applied.rows)
+                self.assertEqual((row["fault_exposed"], row["fault_event_ids"]),
+                                 (True, [eid, cut_id]))
 
     def test_wall_clock_events(self):
-        for events, reached in ((["refused_in_outage"], False),
-                                (["held_in_outage", "client_left_while_held"], False),
-                                (["upstream_connect_failed"], False),
-                                (["conn_open", "request_forwarded", "conn_frozen_by_outage"], True),
-                                (["conn_open", "request_forwarded", "conn_reset_by_outage"], True)):
+        for events, request in ((["refused_in_outage"], "none"),
+                                (["held_in_outage", "client_left_while_held"], "none"),
+                                (["upstream_connect_failed"], "none"),
+                                (["conn_open", "request_forwarded", "request_complete",
+                                  "conn_frozen_by_outage"], "complete"),
+                                (["conn_open", "request_forwarded", "conn_reset_by_outage"],
+                                 "partial")):
             with self.subTest(events=events):
                 log = Log()
                 for e in events:
                     log.add(e, AID)
+                log.end(request=request)
                 row = self.one(log.rows)
-                self.assertEqual((row["reached_server"], row["fault_exposed"]), (reached, True))
+                self.assertEqual((row["reached_server"], row["fault_exposed"]),
+                                 (request == "complete", True))
                 self.assertTrue(row["fault_event_ids"])
 
-    def test_partly_forwarded_request_did_not_reach_the_server(self):
+    def test_fault_key_only_events(self):
+        # Only the X-Fault-Key line had arrived: joined within the attempt's time span...
         log = Log()
-        for e in ("conn_open", "request_forwarded", "conn_frozen_by_outage",
-                  "request_dropped_client_left", "conn_close"):
-            log.add(e, AID)
-        row = self.one(log.rows)
-        self.assertEqual((row["reached_server"], row["fault_exposed"]), (False, True))
-
-    def test_partial_and_unavailable_attribution(self):
-        log = Log()
-        log.add("conn_reset_by_outage", AID)
-        log.rows[-1]["fault_key"] = ""            # head cut after X-Attempt-ID only
+        log.add("refused_in_outage", key=KEY)
+        log.add("conn_end", detail='{"request": "none"}', key=KEY)
         row = self.one(log.rows)
         self.assertEqual((row["fault_exposed"], row["reached_server"]), (True, False))
-        key_only = Log("cloud")
-        key_only.add("refused_in_outage")
-        key_only.rows[-1]["fault_key"] = KEY      # only the X-Fault-Key line had arrived
-        row = self.one(key_only.rows)
-        self.assertEqual((row["fault_exposed"], row["fault_event_ids"]), (True, ["cloud:1"]))
-        stray = Log("x")
-        stray.add("refused_in_outage")
-        stray.rows[-1]["fault_key"] = "t9/r0/worker0/a0"
-        with self.assertRaisesRegex(faults.JoinError, "match no attempt"):
-            faults.join([attempt()], [stray.rows])
-        lost = Log("other")
-        lost.add("conn_reset_by_outage")          # no tag line had arrived
-        self.assertEqual(faults.unattributed_fault_events([log.rows, key_only.rows,
-                                                           lost.rows]), 1)
+        # ...but fault keys repeat across runs: one from far outside it is not this run's.
+        foreign = Log()
+        foreign.add("refused_in_outage", key=KEY, t=5000.0)
+        report = {}
+        row, = faults.join([attempt()], [foreign.rows], report=report)
+        self.assertEqual((row["fault_exposed"], report["unattributed"]), (None, 1))
 
     def test_untagged_and_global_events_are_ignored(self):
         log = Log()
-        log.add("proxy_start")
         log.add("outage_start", detail='{"start_s": 1}')
         log.add("conn_open")                     # an untagged connection
         log.clean()
         self.assertEqual(self.one(log.rows)["fault_exposed"], False)
 
     def test_process_windows(self):
-        stop = Log("stop")
+        stop = StopLog()
         s0 = stop.add("process_stop", t=100.0)
         stop.add("process_start", t=101.0)
         stop.add("server_ready", t=101.5)
         stop.add("model_loaded", t=103.0)
         s1 = stop.add("process_stop", t=200.0)
-        stop.add("process_start", t=201.0)       # nothing after: ends at process_start
-        s2 = stop.add("process_stop", t=300.0)   # never restarted: open-ended
+        stop.add("process_start", t=201.0)       # launched, never verified
+        s2 = stop.add("process_stop", t=300.0)
+        stop.add("process_start", t=301.0)
+        stop.add("server_ready", t=302.0)        # no model polling: ends at server_ready
         self.assertEqual(faults.process_windows(stop.rows),
-                         [(s0, 100.0, 103.0), (s1, 200.0, 201.0), (s2, 300.0, float("inf"))])
+                         [(s0, 100.0, 103.0), (s1, 200.0, 300.0), (s2, 300.0, 302.0)])
         cases = [((99.0, 100.0), []),            # ends as the stop begins: not touched
                  ((99.0, 100.1), [s0]),
                  ((102.9, 104.0), [s0]),         # cold start: before the model was back
                  ((103.0, 104.0), []),
-                 ((201.0, 202.0), []),
-                 ((400.0, 401.0), [s2])]
+                 ((250.0, 251.0), [s1]),         # an unverified restart keeps it open
+                 ((302.0, 303.0), [])]
         for (t0, t1), want in cases:
             with self.subTest(span=(t0, t1)):
-                row = self.one([], {"edge_cpu": stop.rows}, attempt(t_start=t0, t_end=t1))
-                self.assertEqual(row["fault_event_ids"], want)
-                self.assertEqual(row["fault_exposed"], True if want else None)
-        # Another endpoint's attempts are not touched by this server's stops.
-        edge, cloud = faults.join([attempt(t_start=100.5),
-                                   attempt("run/t2/r0/worker0/a0", "cloud", t_start=100.5)],
-                                  [[]], {"edge_cpu": stop.rows})
-        self.assertEqual((edge["fault_event_ids"], cloud["fault_event_ids"]), ([s0], []))
+                proxy = Log()
+                proxy.add("request_forwarded", AID, t=t0)
+                proxy.add("conn_end", AID, '{"request": "unknown"}', t=t1)
+                row = self.one(proxy.rows, {"edge_cpu": stop.rows},
+                               attempt(t_start=t0, t_end=t1))
+                self.assertEqual([e for e in row["fault_event_ids"]
+                                  if e.startswith("stop")], want)
+                self.assertEqual(row["fault_exposed"], True if want else False)
 
-    def test_window_end_priority(self):
-        stop = Log("stop")
-        s0 = stop.add("process_stop", t=10.0)
-        stop.add("process_start", t=11.0)
-        stop.add("server_ready", t=12.0)
-        stop.add("process_stop", t=20.0)
-        self.assertEqual(faults.process_windows(stop.rows)[0], (s0, 10.0, 12.0))
+    def test_process_logs_must_be_attributable(self):
+        proxy = Log().clean()
+        ok = StopLog()
+        ok.add("process_stop", t=100.2)
+        ok.add("server_ready", t=100.4)
+        self.one(proxy.rows, {"edge_cpu": ok.rows})
+        cases = [
+            ({"cloud": ok.rows}, attempt(endpoint="cloud"), "written for 'edge_cpu'"),
+            ({"edge_cpu": StopLog(anchor="1001.4:0.0").rows}, None, "differ by 1.400 s"),
+            ({"edge_cpu": StopLog(anchor=None).rows}, None, "recorded no clock anchor"),
+            ({"edge_cpu": ok.rows[1:]}, None, "no script_start"),
+        ]
+        for process, a, why in cases:
+            with self.subTest(why=why), self.assertRaisesRegex(faults.JoinError, why):
+                faults.join([a or attempt()], [proxy.rows], process)
+        late = Log()                             # the client is on another timeline
+        late.add("request_forwarded", AID, t=103.0)
+        late.end()
+        with self.assertRaisesRegex(faults.JoinError, "outside their attempts"):
+            faults.join([attempt()], [late.rows], {"edge_cpu": ok.rows})
 
     def test_inconsistent_logs_are_refused(self):
         log = Log().clean()
@@ -196,7 +252,7 @@ class TestJoin(unittest.TestCase):
         with self.assertRaisesRegex(faults.JoinError, "not in attempts"):
             faults.join([attempt()], [stray.rows])
         bad = Log().clean()
-        bad.rows[0]["fault_key"] = "t2/r0/worker0/a0"
+        bad.rows[1]["fault_key"] = "t2/r0/worker0/a0"
         with self.assertRaisesRegex(faults.JoinError, "fault_key"):
             faults.join([attempt()], [bad.rows])
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +325,12 @@ class TestDamagedAndInconsistentInput(unittest.TestCase):
         down.add("server_ready", t=302.0)
         self.assertEqual(faults.process_windows(down.rows),
                          [(s0, 100.0, 300.0), (s1, 300.0, 302.0)])  # down until the next stop
+        crashed = Log("stop")                    # the start command exited with an error
+        s0 = crashed.add("process_stop", t=100.0)
+        crashed.add("process_start", t=101.0)
+        crashed.add("process_start_failed", t=101.2)
+        crashed.add("script_end", t=101.3)
+        self.assertEqual(faults.process_windows(crashed.rows), [(s0, 100.0, float("inf"))])
 
     def test_a_failed_join_leaves_the_run_directory_untouched(self):
         root = Path(self.tmp.name)
