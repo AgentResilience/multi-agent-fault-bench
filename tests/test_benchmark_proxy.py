@@ -96,5 +96,23 @@ class TestLoopbackIgnoresProxy(unittest.TestCase):
         self.assertIs(benchmark.session("http://example.com/"), remote)
 
 
+
+class TestTimeline(unittest.TestCase):
+    """Request epochs come from the run's clock anchor, like the proxies' event logs, so
+    outage windows line up with requests even when the wall clock has drifted."""
+
+    def test_request_epochs_use_the_shared_clock(self):
+        from types import SimpleNamespace
+        rec = {"status": 200, "ttft_s": 0.1, "total_s": 0.5, "completion_tokens": 3,
+               "n_chunks": 3, "error": "", "req_bytes": 1, "resp_bytes": 1}
+        args = SimpleNamespace(strategy="single", url="http://127.0.0.1:1/v1/chat/completions",
+                               model="m", connect_timeout=1, timeout=1, endpoint_label="edge")
+        with mock.patch.object(benchmark, "stream_once", return_value=dict(rec)), \
+                mock.patch.object(benchmark.clock, "now", side_effect=[1000.0, 1000.5]), \
+                mock.patch("time.time", return_value=5.0):
+            out = benchmark.do_request(args, {}, lambda model: {})
+        self.assertEqual((out["t_start_epoch"], out["t_end_epoch"]), (1000.0, 1000.5))
+
+
 if __name__ == "__main__":
     unittest.main()

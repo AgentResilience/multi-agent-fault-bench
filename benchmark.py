@@ -39,6 +39,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import requests
 
+from mafb.inference import clock   # the proxies' timeline: epochs must line up with their logs
+
 DEFAULT_MODEL = "qwen2.5:1.5b"
 PROMPT = "Write a short paragraph about cloud computing."
 
@@ -151,7 +153,7 @@ def tpot(rec):
 
 def do_request(args, headers, payload_for):
     """Run one logical request under the chosen strategy."""
-    t_start = time.time()
+    t_start = clock.now()
     if args.strategy == "single":
         rec = stream_once(args.url, headers, payload_for(args.model),
                           args.connect_timeout, args.timeout)
@@ -177,7 +179,7 @@ def do_request(args, headers, payload_for):
                        edge_error=(edge["error"] or f"status {edge['status']}")[:200],
                        wasted_s=wasted)
     rec["t_start_epoch"] = t_start
-    rec["t_end_epoch"] = time.time()
+    rec["t_end_epoch"] = clock.now()
     rec["tpot_s"] = tpot(rec)
     return rec
 
@@ -289,18 +291,18 @@ def main():
             plan = schedule(args, rng)
             if plan is None:
                 for i in range(args.requests):
-                    t_sched = time.time()
+                    t_sched = clock.now()
                     rec = do_request(args, headers, payload_for)
                     record(run, i, t_sched, rec)
                     if rec["status"] == 429:
                         time.sleep(5)
                     time.sleep(args.gap)
             else:
-                t_run = time.time()
+                t_run = clock.now()
                 with ThreadPoolExecutor(max_workers=args.max_concurrency) as pool:
                     futures = []
                     for i, off in enumerate(plan):
-                        delay = t_run + off - time.time()
+                        delay = t_run + off - clock.now()
                         if delay > 0:
                             time.sleep(delay)
                         t_sched = t_run + off

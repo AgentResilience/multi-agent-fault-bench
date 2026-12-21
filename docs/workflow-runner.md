@@ -37,6 +37,10 @@ execution. After all logs are closed, record actual row counts by filename and
 the verified model digest and hardware tier for each endpoint used. If fault
 evidence is added later, record its row count in the manifest too. The manifest
 format is defined in the [record validator contract](../schemas/README.md).
+`python -m mafb.manifest start` and `finalize` write it: see `mafb/manifest.py`.
+For computed token counts, pass `HFTokenCounter` from `mafb.tokenizer` as the
+real client's `token_counter`; `python -m mafb.token_check` reports how closely
+computed and reported counts agree.
 The runner creates exclusive workflow and grade logs and flushes each row.
 When a client raises, the runner stops submitting jobs as soon as it observes
 the error, writes finalized results from jobs already in flight, and propagates
