@@ -10,7 +10,9 @@ directory. It keeps the finalized manifest only if the run validates (--allow-in
 keeps it anyway, for a run that crashed). Times come from the run's clock anchor
 (mafb.inference.clock), the same timeline as the records. Export one anchor for the
 whole run first (`eval "$(python -m mafb.clock_anchor)"`), so start, the run and finalize
-share it even if the WSL clock jumps while the laptop sleeps.
+share it even if the WSL clock jumps while the laptop sleeps: the command line refuses
+to start without it, and finalize refuses an anchor more than 1 ms from the one start
+recorded (the limit the fault join uses).
 
     python -m mafb.manifest start results/pilot1 pilot1.json
     ... run the workflows into results/pilot1 ...
@@ -22,10 +24,16 @@ The spec file (paths are relative to the spec file's folder):
      "prompt_version": "v0.2.0", "expected_workflow_count": 60,
      "config": "experiments.json", "fault_config": "faults/pilot.json",
      "task_set": "workload/pilot_questions.jsonl",
-     "tokenizer_dir": "~/mafb-tokenizers/qwen2.5-1.5b-instruct",      (optional)
+     "tokenizer_dir": "~/mafb-tokenizers/qwen2.5-1.5b-instruct",
+         (or "tokenizer_id": "mock-whitespace" for a built-in test tokenizer; leave
+          both out only for a run without computed token counts)
      "endpoints": {"edge_cpu": {"model": "qwen2.5:1.5b",
                                 "ollama_url": "http://127.0.0.1:11434",
                                 "hardware_tier": "cpu_laptop"}}}
+
+A run whose attempts carry computed token counts must name its tokenizer here, and finalize
+refuses attempts counted with any other. A pinned tokenizer (owner/name@commit) is
+recorded with the SHA-256 of its files, and finalize checks the folder still holds them.
 
 ollama_url is the Ollama server itself, not the fault proxy in front of it, so these
 checks never appear in the proxy's event logs. Any other endpoint field (url,
@@ -56,8 +64,8 @@ _PATHS = ("config", "fault_config", "task_set")
 _ENDPOINT_REQUIRED = ("model", "ollama_url", "hardware_tier")
 _ENDPOINT_RESERVED = ("model_digest", "backend_version")
 CLOCK_TOLERANCE_S = 1.0     # manifest and record times may come from different processes
-_CLOCK_HINT = ("If the processes did not share a clock anchor, export the line printed by "
-               "`python -m mafb.clock_anchor` once before start, the run and finalize.")
+_CLOCK_HINT = ("Export the line printed by `python -m mafb.clock_anchor` once, before start, "
+               "and keep it for the run and finalize.")
 
 
 class ManifestError(Exception):
@@ -74,6 +82,26 @@ def utc_now() -> str:
 def _anchor() -> str:
     from .inference import clock
     return clock.anchor_string()
+
+
+def _anchor_shared() -> bool:
+    from .inference import clock
+    return clock.SHARED
+
+
+def _check_anchor(stored) -> None:
+    """start and finalize must share one clock anchor, as the join requires of the logs
+    (mafb.faults.MAX_ANCHOR_GAP_S): otherwise their times are on different timelines."""
+    from .faults import MAX_ANCHOR_GAP_S
+    from .inference import clock
+    try:
+        gap = abs(clock.anchor_offset(stored) - clock.anchor_offset(_anchor()))
+    except (AttributeError, TypeError, ValueError):
+        raise ManifestError("the manifest records no valid clock_anchor") from None
+    if gap > MAX_ANCHOR_GAP_S:
+        raise ManifestError(f"finalize runs on a different clock anchor from start (they "
+                            f"differ by {gap:.3f} s). Finalize in the shell that started the "
+                            f"run, or first: export {clock.ENV}={stored}")
 
 
 def _sha256_file(path: Path) -> str:
@@ -171,6 +199,16 @@ def _check_spec(spec) -> None:
             if key in ep:
                 raise ManifestError(f"spec: endpoint {name}: {key} is read from the server, "
                                     "not written in the spec")
+    if spec.get("tokenizer_dir") and spec.get("tokenizer_id"):
+        raise ManifestError("spec: give tokenizer_dir or tokenizer_id, not both")
+    tid = spec.get("tokenizer_id")
+    if tid is not None:
+        from .tokenizer import is_pinned_id
+        if not isinstance(tid, str) or not tid.strip():
+            raise ManifestError("spec: tokenizer_id must be a nonempty string")
+        if is_pinned_id(tid):
+            raise ManifestError(f"spec: {tid} is a pinned tokenizer: give its tokenizer_dir, "
+                                "so its files are recorded and checked")
 
 
 def _resolve(base: Path, value: str) -> Path:
@@ -219,12 +257,15 @@ def start(run_dir, spec: dict, *, spec_dir=".", repo_dir=None, probe=probe_ollam
         "endpoints": endpoints,
         "task_set": spec["task_set"],
         "clock_anchor": _anchor(),
+        "clock_anchor_shared": _anchor_shared(),
         "python": platform.python_version(),
         "client_host": platform.node(),
         "os": platform.platform(),
     }
     if spec.get("tokenizer_dir"):
         manifest["tokenizer"] = _tokenizer_info(_resolve(base, spec["tokenizer_dir"]))
+    elif spec.get("tokenizer_id"):
+        manifest["tokenizer"] = {"tokenizer_id": spec["tokenizer_id"], "files": None}
     for key in ("notes", "machine_owner", "power_state"):
         if key in spec:
             manifest[key] = spec[key]
@@ -244,7 +285,8 @@ def _tokenizer_info(folder: Path) -> dict:
         source = verify_folder(folder)
     except TokenizerError as exc:
         raise ManifestError(f"tokenizer: {exc}") from None
-    info = {"tokenizer_id": f"{source['repo']}@{source['revision']}", "files": source["files"]}
+    info = {"tokenizer_id": f"{source['repo']}@{source['revision']}", "files": source["files"],
+            "dir": str(folder.resolve())}
     try:
         import tokenizers
         info["tokenizers_version"] = tokenizers.__version__
@@ -291,18 +333,14 @@ def finalize(run_dir, *, probe=probe_ollama, now=utc_now, recheck=True,
     if manifest.get("ended_utc") and not force:
         raise ManifestError(f"{path} is already finalized; pass force=True (--force) "
                             "to recount")
+    _check_anchor(manifest.get("clock_anchor"))
     counts, records = _read_counts(root)
     used = {r.get("endpoint") for r in records["attempts.jsonl"]}
     unknown = sorted(str(e) for e in used - manifest["endpoints"].keys())
     if unknown:
         raise ManifestError(f"attempts use endpoints the manifest never checked: "
                             f"{', '.join(unknown)}")
-    tok = manifest.get("tokenizer")
-    if isinstance(tok, dict):
-        ids = {r.get("tokenizer_id") for r in records["attempts.jsonl"]} - {None}
-        if ids - {tok.get("tokenizer_id")}:
-            raise ManifestError(f"attempts were counted with {', '.join(sorted(ids))}, "
-                                f"not the recorded tokenizer {tok.get('tokenizer_id')}")
+    _check_tokenizer(manifest.get("tokenizer"), records["attempts.jsonl"], recheck)
     if recheck:
         for name, meta in manifest["endpoints"].items():
             if name not in used:
@@ -321,6 +359,10 @@ def finalize(run_dir, *, probe=probe_ollama, now=utc_now, recheck=True,
     manifest["ended_utc"] = ended
     manifest["record_counts"] = counts
     manifest["model_recheck"] = "ok" if recheck else "skipped"
+    if manifest.get("tokenizer"):
+        manifest["tokenizer_recheck"] = ("ok" if recheck and manifest["tokenizer"].get("files")
+                                         else "skipped" if manifest["tokenizer"].get("files")
+                                         else "not applicable")
     _write(path, manifest)
     from .validate import validate_run_directory
     errors = validate_run_directory(root)
@@ -332,6 +374,41 @@ def finalize(run_dir, *, probe=probe_ollama, now=utc_now, recheck=True,
                             f"({len(errors)} error(s)): " + "; ".join(errors[:5])
                             + (" ..." if len(errors) > 5 else ""))
     return errors
+
+
+def _check_tokenizer(tok, attempts: list, recheck: bool) -> None:
+    """Computed counts need a recorded tokenizer, and a pinned one its file hashes."""
+    from .tokenizer import TokenizerError, is_pinned_id, verify_folder
+    ids = sorted({r.get("tokenizer_id") for r in attempts} - {None})
+    if not ids:
+        return
+    if not isinstance(tok, dict) or not isinstance(tok.get("tokenizer_id"), str):
+        raise ManifestError(f"attempts carry computed token counts ({', '.join(ids)}) but "
+                            "the manifest records no tokenizer: give tokenizer_dir in the "
+                            "spec when starting the run")
+    if ids != [tok["tokenizer_id"]]:
+        raise ManifestError(f"attempts were counted with {', '.join(ids)}, "
+                            f"not the recorded tokenizer {tok['tokenizer_id']}")
+    if not is_pinned_id(tok["tokenizer_id"]):
+        return                                          # a built-in test tokenizer
+    files = tok.get("files")
+    if (not isinstance(files, dict) or not files
+            or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                       for v in files.values())):
+        raise ManifestError(f"tokenizer {tok['tokenizer_id']}: the manifest has no valid "
+                            "file hashes, so its provenance cannot be checked")
+    if not recheck:
+        return
+    if not isinstance(tok.get("dir"), str):
+        raise ManifestError(f"tokenizer {tok['tokenizer_id']}: no folder recorded to recheck")
+    try:
+        source = verify_folder(Path(tok["dir"]))
+    except TokenizerError as exc:
+        raise ManifestError(f"tokenizer: {exc}") from None
+    if (f"{source['repo']}@{source['revision']}" != tok["tokenizer_id"]
+            or source["files"] != files):
+        raise ManifestError(f"tokenizer: {tok['dir']} no longer holds the files recorded "
+                            "at start")
 
 
 def _check_span(records: dict, started: float, ended: float) -> None:
@@ -379,6 +456,9 @@ def main(argv=None) -> int:
                 spec = json.loads(spec_path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ManifestError(f"{spec_path}: {exc}") from None
+            if not _anchor_shared():
+                raise ManifestError("MAFB_CLOCK_ANCHOR is not set, so finalize and the run "
+                                    "could not share this clock. " + _CLOCK_HINT)
             m = start(args.run_dir, spec, spec_dir=spec_path.resolve().parent)
             print(f"started {m['run_id']} at {m['started_utc']} on commit "
                   f"{m['code_commit'][:12]}{' (uncommitted changes)' if m['code_dirty'] else ''}")

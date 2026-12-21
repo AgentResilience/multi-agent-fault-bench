@@ -9,14 +9,16 @@ counts on cut attempts, where the server reports nothing. It also compares conte
 with reported completion tokens, because one chunk per token would make n_chunks a second
 count for cut streams (section 7.1). The difference is always computed minus reported.
 
-Token accounting. For each policy, it adds up what the attempts cost in tokens, two ways:
+Token accounting. For each policy, it adds up what the attempts cost in tokens, prompt
+and completion separately (a count of one kind is used even when the other is missing),
+two ways:
   - successful only: reported counts of successful attempts, which is what a cost
     estimate built from successful calls sees;
-  - all attempts: reported counts where the server sent them, otherwise computed
-    estimates, and zero where the request certainly never reached the server: either
+  - all attempts: the reported count where the server sent one, otherwise the computed
+    estimate, and zero where the request certainly never reached the server: either
     reached_server is false (attempt_faults.jsonl) or the client never connected
-    (conn_refused, connect_timeout). Attempts with neither are counted as unknown,
-    never as zero.
+    (conn_refused, connect_timeout). A count with none of these is missing: it adds
+    nothing and is counted, never treated as zero.
 The run's records are validated first, because contradictory records (for example
 server-reported tokens on an attempt that never reached the server) would make the
 totals meaningless; --skip-validation runs on them anyway.
@@ -69,55 +71,65 @@ def tokenizer_check(attempts: list) -> list:
 
 
 NEVER_SENT = ("conn_refused", "connect_timeout")   # no connection, so nothing was sent
+KINDS = ("prompt", "completion")
+BASES = ("reported", "computed", "zero", "missing")
 
 
-def classify(r: dict, reached) -> tuple:
-    """(basis, prompt_tokens, completion_tokens) for one attempt.
+def resolve(r: dict, kind: str, reached) -> tuple:
+    """(basis, tokens) for one kind of count of one attempt, independently of the other
+    kind: a reported prompt count is used even when the completion count is missing.
 
-    basis: reported, computed, zero (never reached the server) or unknown."""
+    basis: reported (the server's count), computed (our tokenizer's estimate), zero (the
+    request certainly never reached the server) or missing (no count; tokens is None)."""
     if reached is False or r.get("error_kind") in NEVER_SENT:
-        return "zero", 0, 0
-    rp, rc = r.get("prompt_tokens_reported"), r.get("completion_tokens_reported")
-    if rp is not None and rc is not None:
-        return "reported", rp, rc
-    cp, cc = r.get("prompt_tokens_computed"), r.get("completion_tokens_computed")
-    if cp is not None and cc is not None:
-        # a partial report (prompt only) is kept where it exists
-        return "computed", rp if rp is not None else cp, rc if rc is not None else cc
-    return "unknown", None, None
+        return "zero", 0
+    for basis in ("reported", "computed"):
+        value = r.get(f"{kind}_tokens_{basis}")
+        if value is not None:
+            return basis, value
+    return "missing", None
+
+
+def classify(r: dict, reached) -> dict:
+    """{kind: (basis, tokens)} for both kinds."""
+    return {kind: resolve(r, kind, reached) for kind in KINDS}
+
+
+def _kind_totals() -> dict:
+    return {"tokens": 0, "by_basis": dict.fromkeys(BASES, 0)}
 
 
 def accounting(attempts: list, faults: list | None) -> list:
-    """Per policy: successful-only totals against all-attempt totals."""
+    """Per policy and per kind of count: successful-only against all-attempt totals.
+
+    Each kind is added up on its own. Missing counts add nothing and are counted in
+    by_basis["missing"], so a total is always read together with how many it lacks."""
     reached = {f["attempt_id"]: f.get("reached_server") for f in faults or []}
     out = defaultdict(lambda: {
-        "attempts": 0, "successful": 0, "by_basis": defaultdict(int),
-        "reach_unknown_estimates": 0,
-        "successful_only": {"prompt": 0, "completion": 0, "missing_reports": 0},
-        "all_attempts": {"prompt": 0, "completion": 0, "unknown_attempts": 0}})
+        "attempts": 0, "successful": 0, "reach_unknown_estimates": 0,
+        "successful_only": {k: {"tokens": 0, "missing": 0} for k in KINDS},
+        "all_attempts": {k: _kind_totals() for k in KINDS}})
     for r in attempts:
         p = out[r.get("policy")]
         p["attempts"] += 1
         rs = reached.get(r.get("attempt_id"))
-        basis, prompt, completion = classify(r, rs)
-        p["by_basis"][basis] += 1
-        if basis == "unknown":
-            p["all_attempts"]["unknown_attempts"] += 1
-        else:
-            p["all_attempts"]["prompt"] += prompt
-            p["all_attempts"]["completion"] += completion
-            if basis == "computed" and rs is None:
-                p["reach_unknown_estimates"] += 1
+        counts = classify(r, rs)
+        for kind, (basis, tokens) in counts.items():
+            total = p["all_attempts"][kind]
+            total["by_basis"][basis] += 1
+            total["tokens"] += tokens or 0
+        if rs is None and any(b == "computed" for b, _ in counts.values()):
+            p["reach_unknown_estimates"] += 1
         if r.get("status") == "ok":
             p["successful"] += 1
-            rp, rc = r.get("prompt_tokens_reported"), r.get("completion_tokens_reported")
-            if rp is None or rc is None:
-                p["successful_only"]["missing_reports"] += 1
-            else:
-                p["successful_only"]["prompt"] += rp
-                p["successful_only"]["completion"] += rc
-    return [{"policy": k, **{**v, "by_basis": dict(v["by_basis"])}}
-            for k, v in sorted(out.items(), key=lambda kv: str(kv[0]))]
+            for kind in KINDS:
+                value = r.get(f"{kind}_tokens_reported")
+                slot = p["successful_only"][kind]
+                if value is None:
+                    slot["missing"] += 1
+                else:
+                    slot["tokens"] += value
+    return [{"policy": k, **v} for k, v in sorted(out.items(), key=lambda kv: str(kv[0]))]
 
 
 class InvalidRun(ValueError):
@@ -183,18 +195,17 @@ def main(argv=None) -> int:
         print(f"    prompt      {_fmt(row['prompt'])}")
         print(f"    completion  {_fmt(row['completion'])}")
         print(f"    chunks      {_fmt(row['chunks_vs_reported'])}")
-    print("Token accounting (prompt + completion tokens):")
+    print("Token accounting (tokens; missing counts add nothing and are listed):")
     for p in rep["accounting"]:
-        s, a = p["successful_only"], p["all_attempts"]
-        print(f"  {p['policy']}: {p['attempts']} attempts, {p['successful']} successful; "
-              f"basis {p['by_basis']}")
-        print(f"    successful only  {s['prompt']} + {s['completion']}"
-              + (f" ({s['missing_reports']} successful without a report)"
-                 if s["missing_reports"] else ""))
-        print(f"    all attempts     {a['prompt']} + {a['completion']}"
-              + (f" (+ {a['unknown_attempts']} unknown)" if a["unknown_attempts"] else "")
-              + (f" ({p['reach_unknown_estimates']} estimates with reached_server unknown)"
+        print(f"  {p['policy']}: {p['attempts']} attempts, {p['successful']} successful"
+              + (f", {p['reach_unknown_estimates']} estimate(s) with reached_server unknown"
                  if p["reach_unknown_estimates"] else ""))
+        for kind in KINDS:
+            s, a = p["successful_only"][kind], p["all_attempts"][kind]
+            basis = ", ".join(f"{b} {n}" for b, n in a["by_basis"].items() if n)
+            print(f"    {kind:10s}  successful only {s['tokens']}"
+                  + (f" ({s['missing']} missing)" if s["missing"] else "")
+                  + f"; all attempts {a['tokens']} ({basis})")
     return 0
 
 

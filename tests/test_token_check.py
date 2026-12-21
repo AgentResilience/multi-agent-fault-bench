@@ -50,20 +50,39 @@ class TestTokenizerCheck(unittest.TestCase):
 
 class TestAccounting(unittest.TestCase):
 
-    def test_classify(self):
-        self.assertEqual(tc.classify(att("a", rp=10, rc=2, cp=11, cc=2), None),
-                         ("reported", 10, 2))
-        self.assertEqual(tc.classify(att("a", cp=11, cc=2), True), ("computed", 11, 2))
-        self.assertEqual(tc.classify(att("a", rp=10, cp=11, cc=2), True), ("computed", 10, 2))
-        self.assertEqual(tc.classify(att("a", cp=11, cc=2), False), ("zero", 0, 0))
-        self.assertEqual(tc.classify(att("a"), None), ("unknown", None, None))
-        self.assertEqual(tc.classify(att("a"), False), ("zero", 0, 0))
+    def test_resolve_each_kind_independently(self):
+        r = att("a", rp=84)                                   # prompt reported, nothing else
+        self.assertEqual(tc.classify(r, None), {"prompt": ("reported", 84),
+                                                "completion": ("missing", None)})
+        r = att("a", rc=12, cp=40)                            # completion reported only
+        self.assertEqual(tc.classify(r, True), {"prompt": ("computed", 40),
+                                                "completion": ("reported", 12)})
+        r = att("a", rp=10, rc=2, cp=11, cc=2)
+        self.assertEqual(tc.classify(r, None), {"prompt": ("reported", 10),
+                                                "completion": ("reported", 2)})
+        self.assertEqual(tc.classify(att("a", cp=11, cc=2), False),
+                         {"prompt": ("zero", 0), "completion": ("zero", 0)})
+        self.assertEqual(tc.classify(att("a"), None),
+                         {"prompt": ("missing", None), "completion": ("missing", None)})
+        self.assertEqual(tc.classify(att("a", rp=0, rc=0), None),     # zero is a count
+                         {"prompt": ("reported", 0), "completion": ("reported", 0)})
         # the client never connected: nothing was sent, even without fault evidence
         for kind in ("conn_refused", "connect_timeout"):
-            self.assertEqual(tc.classify({**att("a", status="transport_error", cp=40, cc=0),
-                                          "error_kind": kind}, None), ("zero", 0, 0))
+            self.assertEqual(
+                tc.classify({**att("a", status="transport_error", cp=40, cc=0),
+                             "error_kind": kind}, None)["prompt"], ("zero", 0))
         self.assertEqual(tc.classify({**att("a", status="transport_error", cp=40, cc=0),
-                                      "error_kind": "conn_reset"}, None)[0], "computed")
+                                      "error_kind": "conn_reset"}, None)["prompt"][0],
+                         "computed")
+
+    def test_a_reported_prompt_without_completion_still_counts(self):
+        """The review case: 84 reported prompt tokens must reach both totals."""
+        (acc,) = tc.accounting([att("a", rp=84)], [fault("a", True)])
+        self.assertEqual(acc["successful_only"]["prompt"], {"tokens": 84, "missing": 0})
+        self.assertEqual(acc["successful_only"]["completion"], {"tokens": 0, "missing": 1})
+        self.assertEqual(acc["all_attempts"]["prompt"]["tokens"], 84)
+        self.assertEqual(acc["all_attempts"]["prompt"]["by_basis"]["reported"], 1)
+        self.assertEqual(acc["all_attempts"]["completion"]["by_basis"]["missing"], 1)
 
     def test_successful_only_against_all_attempts(self):
         attempts = [
@@ -80,20 +99,21 @@ class TestAccounting(unittest.TestCase):
         acc = {p["policy"]: p for p in tc.accounting(attempts, faults)}
         ef = acc["edge_first"]
         self.assertEqual((ef["attempts"], ef["successful"]), (5, 1))
-        self.assertEqual(ef["by_basis"], {"computed": 2, "reported": 1, "zero": 1, "unknown": 1})
-        self.assertEqual(ef["successful_only"], {"prompt": 40, "completion": 12,
-                                                 "missing_reports": 0})
-        self.assertEqual(ef["all_attempts"], {"prompt": 120, "completion": 19,
-                                              "unknown_attempts": 1})
+        basis = {"reported": 1, "computed": 2, "zero": 1, "missing": 1}
+        self.assertEqual(ef["all_attempts"]["prompt"], {"tokens": 120, "by_basis": basis})
+        self.assertEqual(ef["all_attempts"]["completion"], {"tokens": 19, "by_basis": basis})
+        self.assertEqual(ef["successful_only"]["prompt"], {"tokens": 40, "missing": 0})
+        self.assertEqual(ef["successful_only"]["completion"], {"tokens": 12, "missing": 0})
         self.assertEqual(ef["reach_unknown_estimates"], 1)            # z/a0
         single = acc["single"]
-        self.assertEqual(single["successful_only"]["missing_reports"], 1)
-        self.assertEqual(single["all_attempts"]["prompt"], 60)
+        self.assertEqual(single["successful_only"]["prompt"], {"tokens": 30, "missing": 1})
+        self.assertEqual(single["all_attempts"]["prompt"]["tokens"], 60)
 
     def test_without_fault_evidence_nothing_is_known_zero(self):
-        acc = tc.accounting([att("x/a0", status="failed", cp=40, cc=0)], None)
-        self.assertEqual(acc[0]["by_basis"], {"computed": 1})
-        self.assertEqual(acc[0]["reach_unknown_estimates"], 1)
+        (acc,) = tc.accounting([att("x/a0", status="failed", cp=40, cc=0)], None)
+        self.assertEqual(acc["all_attempts"]["prompt"]["by_basis"]["computed"], 1)
+        self.assertEqual(acc["all_attempts"]["prompt"]["by_basis"]["zero"], 0)
+        self.assertEqual(acc["reach_unknown_estimates"], 1)
 
 
 class TestReportAndCli(unittest.TestCase):
@@ -135,8 +155,10 @@ class TestReportAndCli(unittest.TestCase):
             self.assertEqual(tc.main([str(self.root), "--skip-validation"]), 0)
         text = out.getvalue()
         self.assertIn("prompt      n=1 exact=0.0% mean=+1.00 range=[+1, +1]", text)
-        self.assertIn("successful only  40 + 12", text)
-        self.assertIn("all attempts     80 + 19", text)
+        self.assertIn("prompt      successful only 40; all attempts 80 (reported 1, computed 1)",
+                      text)
+        self.assertIn("completion  successful only 12; all attempts 19 (reported 1, computed 1)",
+                      text)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(tc.main([str(self.root), "--json", "--skip-validation"]), 0)
@@ -175,9 +197,10 @@ class TestOnARealRun(unittest.TestCase):
         rep = tc.report(root)                    # validates first
         (acc,) = rep["accounting"]
         self.assertEqual(acc["attempts"], 4)
-        self.assertEqual(acc["by_basis"].get("zero"), 1)          # conn_refused
+        self.assertEqual(acc["all_attempts"]["prompt"]["by_basis"]["zero"], 1)  # conn_refused
         self.assertEqual(acc["successful"], 2)
-        self.assertGreater(acc["all_attempts"]["prompt"], acc["successful_only"]["prompt"])
+        self.assertGreater(acc["all_attempts"]["prompt"]["tokens"],
+                           acc["successful_only"]["prompt"]["tokens"])
 
 
 if __name__ == "__main__":

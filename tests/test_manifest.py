@@ -26,6 +26,7 @@ from mafb.validate import validate_run_directory
 from mafb.workflow import run_batch
 
 DIGEST = "65ec06548149" + "a" * 52
+PINNED = "Qwen/Qwen2.5-1.5B-Instruct@" + "9" * 40
 TASKS = [Task("t1", "Calculate 12 + 6."), Task("t2", "Add 2 to 3.")]
 ANSWERS = {"*": "Calculation: 12 + 6 = 18\nFINAL_ANSWER: 18\n"}
 TRUTH = {"t1": "x\n#### 18", "t2": "x\n#### 5"}
@@ -57,6 +58,7 @@ class ManifestCase(unittest.TestCase):
             "run_id": "pilot1", "seed": 42, "fault_protocol": "proxy-v1",
             "prompt_version": "v0.2.0", "expected_workflow_count": len(TASKS),
             "config": "config.json", "fault_config": "faults.json", "task_set": "tasks.jsonl",
+            "tokenizer_id": "mock-whitespace",           # MockInferenceClient's counter
             "endpoints": {
                 "edge_cpu": {"model": "mock", "ollama_url": "http://127.0.0.1:11434",
                              "hardware_tier": "cpu_laptop", "url": "http://127.0.0.1:8001/v1"},
@@ -96,6 +98,31 @@ class ManifestCase(unittest.TestCase):
 
     def manifest(self):
         return json.loads((self.run / "manifest.json").read_text())
+
+    def tokenizer_folder(self):
+        """A folder shaped like `mafb.tokenizer fetch` output, for the pinned PINNED."""
+        import hashlib
+        folder = self.tmp / "tok"
+        folder.mkdir()
+        files = {"tokenizer.json": b"{}", "tokenizer_config.json": b"{}"}
+        for name, data in files.items():
+            (folder / name).write_bytes(data)
+        repo, revision = PINNED.split("@")
+        (folder / "source.json").write_text(json.dumps({
+            "repo": repo, "revision": revision,
+            "files": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}))
+        del self.spec["tokenizer_id"]
+        self.spec["tokenizer_dir"] = "tok"
+        return folder
+
+    def relabel_attempts(self, tokenizer_id):
+        """As if the attempts had been counted by the pinned tokenizer."""
+        path = self.run / "attempts.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for r in rows:
+            if r["tokenizer_id"] is not None:
+                r["tokenizer_id"] = tokenizer_id
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.run.iterdir()}
@@ -181,22 +208,150 @@ class TestStart(ManifestCase):
         self.assertEqual(seen, [False])
 
     def test_tokenizer_folder_is_recorded_and_checked(self):
-        folder = self.tmp / "tok"
-        folder.mkdir()
-        files = {"tokenizer.json": b"{}", "tokenizer_config.json": b"{}"}
-        for name, data in files.items():
-            (folder / name).write_bytes(data)
-        import hashlib
-        (folder / "source.json").write_text(json.dumps({
-            "repo": "Qwen/Qwen2.5-1.5B-Instruct", "revision": "9" * 40,
-            "files": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}))
-        self.spec["tokenizer_dir"] = "tok"
+        folder = self.tokenizer_folder()
         m = self.start()
-        self.assertEqual(m["tokenizer"]["tokenizer_id"], "Qwen/Qwen2.5-1.5B-Instruct@" + "9" * 40)
+        self.assertEqual(m["tokenizer"]["tokenizer_id"], PINNED)
+        self.assertEqual(sorted(m["tokenizer"]["files"]),
+                         ["tokenizer.json", "tokenizer_config.json"])
+        self.assertEqual(m["tokenizer"]["dir"], str(folder.resolve()))
         (self.run / "manifest.json").unlink()
         (folder / "tokenizer.json").write_bytes(b"{ }")
         with self.assertRaisesRegex(ManifestError, "tokenizer: .*changed"):
             self.start()
+
+
+class TestTokenizerProvenance(ManifestCase):
+
+    def test_computed_counts_need_a_recorded_tokenizer(self):
+        del self.spec["tokenizer_id"]
+        self.start()
+        self.execute()
+        with self.assertRaisesRegex(ManifestError, "records no tokenizer"):
+            self.finalize()
+        self.assertNotIn("ended_utc", self.manifest())
+
+    def test_spec_tokenizer_errors(self):
+        for change, message in (({"tokenizer_id": PINNED}, "give its tokenizer_dir"),
+                                ({"tokenizer_dir": "tok"}, "not both"),
+                                ({"tokenizer_id": ""}, "nonempty")):
+            with self.subTest(message):
+                spec = dict(self.spec)
+                self.spec = {**spec, **change}
+                with self.assertRaisesRegex(ManifestError, message):
+                    self.start()
+                self.spec = spec
+        self.assertFalse(self.run.exists())
+
+    def test_pinned_tokenizer_is_rechecked(self):
+        folder = self.tokenizer_folder()
+        self.start()
+        self.execute()
+        self.relabel_attempts(PINNED)
+        self.assertEqual(self.finalize(), [])
+        m = self.manifest()
+        self.assertEqual(m["tokenizer_recheck"], "ok")
+        (folder / "tokenizer.json").write_bytes(b"{ }")           # changed after the run
+        with self.assertRaisesRegex(ManifestError, "tokenizer: .*changed"):
+            self.finalize(force=True)
+        self.assertEqual(self.manifest(), m)
+
+    def test_pinned_tokenizer_folder_gone_or_replaced(self):
+        folder = self.tokenizer_folder()
+        self.start()
+        self.execute()
+        self.relabel_attempts(PINNED)
+        source = json.loads((folder / "source.json").read_text())
+        (folder / "source.json").write_text(json.dumps({**source, "revision": "8" * 40}))
+        with self.assertRaisesRegex(ManifestError, "no longer holds"):
+            self.finalize()
+        import shutil
+        shutil.rmtree(folder)
+        with self.assertRaisesRegex(ManifestError, "no such folder"):
+            self.finalize()
+        self.assertEqual(self.finalize(recheck=False), [])        # an explicit skip
+        self.assertEqual(self.manifest()["tokenizer_recheck"], "skipped")
+
+    def test_pinned_tokenizer_without_hashes_is_refused(self):
+        self.tokenizer_folder()
+        self.start()
+        self.execute()
+        self.relabel_attempts(PINNED)
+        m = self.manifest()
+        for files in (None, {}, {"tokenizer.json": "short"}):
+            with self.subTest(files=files):
+                m["tokenizer"]["files"] = files
+                (self.run / "manifest.json").write_text(json.dumps(m))
+                with self.assertRaisesRegex(ManifestError, "no valid file hashes"):
+                    self.finalize(recheck=False)
+
+    def test_attempts_counted_with_a_pinned_tokenizer_but_a_builtin_recorded(self):
+        self.start()                                     # records mock-whitespace
+        self.execute()
+        self.relabel_attempts(PINNED)
+        with self.assertRaisesRegex(ManifestError, "not the recorded tokenizer mock"):
+            self.finalize()
+
+    def test_run_without_computed_counts_needs_no_tokenizer(self):
+        del self.spec["tokenizer_id"]
+        self.start()
+        self.execute()
+        self.relabel_attempts(None)
+        path = self.run / "attempts.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for r in rows:
+            r.update(prompt_tokens_computed=None, completion_tokens_computed=None,
+                     token_source="reported" if r["prompt_tokens_reported"] is not None
+                     else "none")
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual(self.finalize(), [])
+        self.assertNotIn("tokenizer_recheck", self.manifest())
+
+
+class TestClockAnchor(ManifestCase):
+
+    def test_start_records_the_anchor(self):
+        from mafb.inference import clock
+        m = self.start()
+        self.assertEqual(m["clock_anchor"], clock.anchor_string())
+        self.assertEqual(m["clock_anchor_shared"], clock.SHARED)
+
+    def test_finalize_on_another_anchor_is_refused(self):
+        """The review case: a 3 s anchor difference must not finalize."""
+        from mafb.inference import clock
+        self.start()
+        self.execute()
+        before = (self.run / "manifest.json").read_bytes()
+        wall, perf = clock.anchor_string().split(":")
+        for shift, ok in ((3.0, False), (0.002, False), (0.0005, True)):
+            with self.subTest(shift=shift):
+                other = f"{float(wall) + shift!r}:{perf}"
+                with mock.patch.object(mf, "_anchor", return_value=other):
+                    if ok:
+                        self.assertEqual(self.finalize(), [])
+                    else:
+                        with self.assertRaisesRegex(ManifestError, "different clock anchor"):
+                            self.finalize()
+                        self.assertEqual((self.run / "manifest.json").read_bytes(), before)
+
+    def test_missing_or_broken_anchor_is_refused(self):
+        self.start()
+        self.execute()
+        m = self.manifest()
+        for anchor in (None, "", "nonsense", 5):
+            with self.subTest(anchor=anchor):
+                m["clock_anchor"] = anchor
+                (self.run / "manifest.json").write_text(json.dumps(m))
+                with self.assertRaisesRegex(ManifestError, "no valid clock_anchor"):
+                    self.finalize()
+
+    def test_cli_start_needs_a_shared_anchor(self):
+        (self.tmp / "spec.json").write_text(json.dumps(self.spec))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+                mock.patch.object(mf, "_anchor_shared", return_value=False):
+            self.assertEqual(mf.main(["start", str(self.run), str(self.tmp / "spec.json")]), 1)
+        self.assertIn("MAFB_CLOCK_ANCHOR is not set", err.getvalue())
+        self.assertFalse(self.run.exists())
 
 
 class TestFinalize(ManifestCase):
@@ -449,7 +604,8 @@ class TestCli(ManifestCase):
     def test_start_cli_reports_errors(self):
         (self.tmp / "spec.json").write_text(json.dumps({**self.spec, "seed": None}))
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), \
+                mock.patch.object(mf, "_anchor_shared", return_value=True):
             self.assertEqual(mf.main(["start", str(self.run), str(self.tmp / "spec.json")]), 1)
             self.assertEqual(mf.main(["start", str(self.run), str(self.tmp / "none.json")]), 1)
         self.assertIn("seed must be an integer", err.getvalue())

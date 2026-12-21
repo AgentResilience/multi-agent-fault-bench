@@ -61,6 +61,14 @@ class TokenizerError(Exception):
     """The tokenizer folder is missing, changed or unusable."""
 
 
+def is_pinned_id(tokenizer_id) -> bool:
+    """True for the IDs HFTokenCounter gives: <owner>/<name>@<40-digit commit>."""
+    if not isinstance(tokenizer_id, str) or tokenizer_id.count("@") != 1:
+        return False
+    repo, revision = tokenizer_id.split("@")
+    return bool(_REPO.fullmatch(repo) and _REVISION.fullmatch(revision))
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
