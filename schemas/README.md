@@ -100,7 +100,9 @@ JSONL files without a manifest.
 
 Informational fields may include `url`, `task_set`, `quantization`,
 `num_parallel`, `keep_alive`, `os`, `driver`, `machine_owner`, `client_host`,
-`python`, `requests_version`, `power_state` and `notes`.
+`python`, `requests_version`, `power_state` and `notes`. Manifests written by
+`python -m mafb.manifest` also record `code_status`, `model_recheck`,
+`tokenizer` and each endpoint's `ollama_url`.
 
 Hash checks validate the recorded format. Confirming the actual Git checkout,
 configuration, model or dataset requires the corresponding artifacts.

@@ -20,9 +20,9 @@ Design notes
 - Tie rule, the same as the mock: when two limits expire at the same moment, the ranking
   is step_deadline > ttft_deadline > stream_idle > read_timeout > connect_timeout.
 
-Computed token counts come from an optional token counter (see TokenCounter). Without one
-they stay null, which the record format allows; the tokenizer itself lands with token
-accounting (build plan PR6).
+Computed token counts come from an optional token counter (see TokenCounter;
+mafb.tokenizer.HFTokenCounter is the real one). Without one they stay null, which the
+record format allows.
 """
 
 from __future__ import annotations
